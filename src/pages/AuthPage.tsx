@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { ChatBackend } from '../lib/chatApi';
+import { Icon } from '../components/Icon';
 
 interface Props {
   backend: ChatBackend;
@@ -11,6 +12,7 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig }) =
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [username, setUsername] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -46,100 +48,125 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig }) =
   };
 
   return (
-    <div className="h-full w-full overflow-y-auto bg-surface">
-      <div className="mx-auto flex min-h-full max-w-[340px] flex-col px-6 pt-20 pb-10 pt-safe">
-        <div className="mb-10 flex h-14 w-14 items-center justify-center rounded-[14px] bg-brand-500 text-white">
-          <svg width="28" height="28" viewBox="0 0 48 48" fill="none">
-            <path
-              d="M12 17.5C12 14.46 14.46 12 17.5 12h13c3.04 0 5.5 2.46 5.5 5.5v9c0 3.04-2.46 5.5-5.5 5.5H22l-6.8 4.9c-.82.59-1.95 0-1.95-1V31"
-              stroke="white"
-              strokeWidth="3"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </div>
-
-        <h1 className="text-[26px] font-semibold tracking-tight text-primary">{mode === 'login' ? '登录' : '注册新账号'}</h1>
-        <p className="mt-1.5 text-[14px] text-secondary">{mode === 'login' ? '登录后继续你的对话' : '注册后即可与好友聊天'}</p>
-
-        <div className="mt-8 flex gap-6 border-b border-hairline">
-          <button
-            onClick={() => {
-              setMode('login');
-              setMessage(null);
-            }}
-            className={`pb-2.5 text-[15px] transition-colors ${
-              mode === 'login' ? 'border-b-2 border-brand-500 font-medium text-primary' : 'text-secondary'
-            }`}
-          >
-            登录
-          </button>
-          <button
-            onClick={() => {
-              setMode('register');
-              setMessage(null);
-            }}
-            className={`pb-2.5 text-[15px] transition-colors ${
-              mode === 'register' ? 'border-b-2 border-brand-500 font-medium text-primary' : 'text-secondary'
-            }`}
-          >
-            注册
-          </button>
-        </div>
-
-        <form onSubmit={submit} className="mt-5 space-y-3">
-          {mode === 'register' && (
-            <input
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="昵称（选填）"
-              className="h-12 w-full rounded-[8px] bg-surface-2 px-3.5 text-[15px] text-primary placeholder:text-tertiary"
-            />
-          )}
-          <input
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="邮箱"
-            autoCapitalize="off"
-            autoCorrect="off"
-            className="h-12 w-full rounded-[8px] bg-surface-2 px-3.5 text-[15px] text-primary placeholder:text-tertiary"
-          />
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="密码（至少 6 位）"
-            className="h-12 w-full rounded-[8px] bg-surface-2 px-3.5 text-[15px] text-primary placeholder:text-tertiary"
-          />
-
-          {message && (
-            <div className="rounded-[8px] bg-[#FA5151]/10 px-3 py-2.5 text-[13px] leading-relaxed text-[#D94343] whitespace-pre-line">
-              {message}
+    <div className="h-full w-full overflow-y-auto bg-md-bg pt-safe">
+      <div className="mx-auto flex min-h-full w-full max-w-[420px] flex-col justify-center px-4 py-8">
+        <div className="rounded-3xl border border-md-outline-variant bg-md-card p-6 shadow-[0_1px_3px_rgba(0,0,0,0.04)] sm:p-8">
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-md-primary-bg text-md-on-primary">
+              <Icon name="chat_bubble" size={24} filled />
             </div>
-          )}
+            <span className="text-[20px] font-medium tracking-tight text-md-on-surface">Chat</span>
+          </div>
 
-          <button
-            type="submit"
-            disabled={busy}
-            className="mt-2 h-12 w-full rounded-[8px] bg-brand-500 text-[15px] font-medium text-white transition active:bg-brand-600 disabled:opacity-60"
-          >
-            {busy ? '请稍候…' : mode === 'login' ? '登录' : '注册并登录'}
-          </button>
-        </form>
+          <h1 className="mt-6 text-[28px] font-normal tracking-tight text-md-on-surface">
+            {mode === 'login' ? '登录' : '创建账号'}
+          </h1>
+          <p className="mt-1.5 text-[14px] text-md-secondary">
+            {mode === 'login' ? '使用邮箱账号继续你的对话' : '注册后即可与好友实时聊天'}
+          </p>
 
-        <div className="mt-6 text-center">
-          <button onClick={anonymous} disabled={busy} className="text-[14px] text-secondary active:text-primary">
-            匿名体验
-          </button>
+          <div className="mt-6 flex rounded-full bg-md-container p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('login');
+                setMessage(null);
+              }}
+              className={`h-10 flex-1 rounded-full text-[14px] font-medium transition ${
+                mode === 'login' ? 'bg-md-sel text-md-on-sel shadow-sm' : 'text-md-secondary hover:text-md-on-surface'
+              }`}
+            >
+              登录
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('register');
+                setMessage(null);
+              }}
+              className={`h-10 flex-1 rounded-full text-[14px] font-medium transition ${
+                mode === 'register' ? 'bg-md-sel text-md-on-sel shadow-sm' : 'text-md-secondary hover:text-md-on-surface'
+              }`}
+            >
+              注册
+            </button>
+          </div>
+
+          <form onSubmit={submit} className="mt-6 space-y-4">
+            {mode === 'register' && (
+              <div>
+                <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">昵称（选填）</label>
+                <input
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="昵称（选填）"
+                  className="h-12 w-full rounded-xl border border-md-outline bg-md-surface px-4 text-[15px] text-md-on-surface transition placeholder:text-md-tertiary focus:border-md-primary focus:ring-2 focus:ring-md-primary/20"
+                />
+              </div>
+            )}
+            <div>
+              <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">邮箱</label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="邮箱"
+                autoCapitalize="off"
+                autoCorrect="off"
+                className="h-12 w-full rounded-xl border border-md-outline bg-md-surface px-4 text-[15px] text-md-on-surface transition placeholder:text-md-tertiary focus:border-md-primary focus:ring-2 focus:ring-md-primary/20"
+              />
+            </div>
+            <div>
+              <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">密码</label>
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="密码（至少 6 位）"
+                  className="h-12 w-full rounded-xl border border-md-outline bg-md-surface px-4 pr-12 text-[15px] text-md-on-surface transition placeholder:text-md-tertiary focus:border-md-primary focus:ring-2 focus:ring-md-primary/20"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((s) => !s)}
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  className="absolute top-1/2 right-2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-md-secondary hover:bg-md-container"
+                >
+                  <Icon name={showPassword ? 'visibility_off' : 'visibility'} size={20} />
+                </button>
+              </div>
+            </div>
+
+            {message && (
+              <div className="rounded-2xl bg-md-error-container px-4 py-3 text-[13px] leading-relaxed text-md-on-error-container whitespace-pre-line">
+                {message}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="h-11 w-full rounded-full bg-md-primary-bg pt-0 text-[15px] font-medium text-md-on-primary transition hover:opacity-90 disabled:opacity-60"
+            >
+              {busy ? '请稍候…' : mode === 'login' ? '登录' : '注册并登录'}
+            </button>
+          </form>
+
+          <div className="mt-4 flex items-center justify-between border-t border-md-outline-variant pt-4">
+            <button
+              onClick={anonymous}
+              disabled={busy}
+              className="h-10 rounded-full px-4 text-[14px] font-medium text-md-primary transition hover:bg-md-sel/40 disabled:opacity-60"
+            >
+              匿名体验
+            </button>
+            <button onClick={onOpenConfig} className="h-10 rounded-full px-3 text-[13px] text-md-secondary transition hover:text-md-on-surface">
+              服务器设置
+            </button>
+          </div>
         </div>
 
-        <div className="mt-auto pt-16 text-center">
-          <button onClick={onOpenConfig} className="text-[12px] text-tertiary active:text-secondary">
-            服务器设置
-          </button>
-        </div>
+        <p className="mt-5 text-center text-[12px] text-md-tertiary">支持网页与 Android 客户端实时互通</p>
       </div>
     </div>
   );

@@ -3,6 +3,7 @@ import schemaSql from '../../supabase/schema.sql?raw';
 import type { SupabaseConfig } from '../lib/types';
 import { saveSupabaseConfig, setDemoMode } from '../lib/supabaseClient';
 import { testSupabaseConnection } from '../lib/chatApi';
+import { Icon } from '../components/Icon';
 
 interface Props {
   initialConfig?: SupabaseConfig | null;
@@ -57,29 +58,29 @@ export const SupabaseSetupPage: React.FC<Props> = ({ initialConfig, onConnected,
   };
 
   return (
-    <div className="h-full w-full overflow-y-auto bg-app">
-      <div className="border-b border-hairline bg-surface pt-safe">
-        <div className="mx-auto flex h-12 max-w-xl items-center justify-between px-4">
+    <div className="h-full w-full overflow-y-auto bg-md-bg pt-safe">
+      <div className="sticky top-0 z-10 border-b border-md-outline-variant bg-md-surface">
+        <div className="mx-auto flex h-14 max-w-xl items-center gap-3 px-4">
           {onCancel ? (
-            <button onClick={onCancel} className="text-[14px] text-secondary">
-              返回
+            <button onClick={onCancel} aria-label="返回" className="flex h-10 w-10 items-center justify-center rounded-full text-md-on-surface hover:bg-md-container">
+              <Icon name="arrow_back" size={22} />
             </button>
           ) : (
-            <span />
+            <span className="w-6" />
           )}
-          <h1 className="text-[16px] font-medium text-primary">服务器设置</h1>
-          <span className="w-8" />
+          <h1 className="flex-1 text-[17px] font-medium text-md-on-surface">服务器设置</h1>
+          <Icon name="dns" size={20} className="text-md-secondary" />
         </div>
       </div>
 
       <div className="mx-auto max-w-xl space-y-4 px-4 py-5 pb-10">
-        <p className="px-1 text-[13px] leading-relaxed text-secondary">
+        <p className="px-1 text-[14px] leading-relaxed text-md-secondary">
           填入 Supabase 项目的 URL 和公开的 Publishable / anon key。首次使用某个新项目时，需先在 SQL Editor 中运行建表脚本。
         </p>
 
-        <div className="overflow-hidden rounded-[10px] bg-surface">
-          <div className="border-b border-hairline px-4 py-3">
-            <label className="block text-xs text-secondary">Project URL</label>
+        <div className="space-y-4 rounded-3xl border border-md-outline-variant bg-md-card p-5">
+          <div>
+            <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">Project URL</label>
             <input
               value={url}
               onChange={(e) => setUrl(e.target.value)}
@@ -87,11 +88,11 @@ export const SupabaseSetupPage: React.FC<Props> = ({ initialConfig, onConnected,
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              className="mt-1 w-full bg-transparent text-[15px] text-primary placeholder:text-tertiary"
+              className="h-12 w-full rounded-xl border border-md-outline bg-md-surface px-4 text-[15px] text-md-on-surface focus:border-md-primary focus:ring-2 focus:ring-md-primary/20"
             />
           </div>
-          <div className="px-4 py-3">
-            <label className="block text-xs text-secondary">Publishable / anon key</label>
+          <div>
+            <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">Publishable / anon key</label>
             <textarea
               value={anonKey}
               onChange={(e) => setAnonKey(e.target.value)}
@@ -100,17 +101,17 @@ export const SupabaseSetupPage: React.FC<Props> = ({ initialConfig, onConnected,
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              className="mt-1 w-full resize-none break-all bg-transparent font-mono text-[13px] text-primary placeholder:text-tertiary"
+              className="w-full resize-none break-all rounded-xl border border-md-outline bg-md-surface px-4 py-3 font-mono text-[13px] text-md-on-surface focus:border-md-primary focus:ring-2 focus:ring-md-primary/20"
             />
           </div>
         </div>
 
         {result && (
           <div
-            className={`rounded-[8px] px-3.5 py-3 text-[13px] leading-relaxed whitespace-pre-line ${
+            className={`rounded-2xl px-4 py-3 text-[13px] leading-relaxed whitespace-pre-line ${
               result.ok && result.schemaReady
-                ? 'bg-brand-50 text-brand-700 dark:bg-brand-500/15 dark:text-brand-100'
-                : 'bg-[#D94343]/10 text-[#D94343]'
+                ? 'bg-md-sel text-md-on-sel'
+                : 'bg-md-error-container text-md-on-error-container'
             }`}
           >
             {result.message}
@@ -120,7 +121,7 @@ export const SupabaseSetupPage: React.FC<Props> = ({ initialConfig, onConnected,
         <button
           onClick={() => handleConnect(false)}
           disabled={busy}
-          className="h-12 w-full rounded-[8px] bg-brand-500 text-[15px] font-medium text-white active:bg-brand-600 disabled:opacity-60"
+          className="h-11 w-full rounded-full bg-md-primary-bg text-[15px] font-medium text-md-on-primary transition hover:opacity-90 disabled:opacity-60"
         >
           {busy ? '测试中…' : '测试并保存'}
         </button>
@@ -128,36 +129,42 @@ export const SupabaseSetupPage: React.FC<Props> = ({ initialConfig, onConnected,
         {result && result.ok && !result.schemaReady && (
           <button
             onClick={() => handleConnect(true)}
-            className="w-full rounded-[8px] border border-strong py-3 text-[13px] text-primary"
+            className="h-11 w-full rounded-full border border-md-outline bg-md-card text-[14px] font-medium text-md-primary hover:bg-md-container"
           >
             忽略提示并继续
           </button>
         )}
 
-        <div className="overflow-hidden rounded-[10px] bg-surface">
-          <div onClick={copySql} className="flex cursor-pointer items-center justify-between border-b border-hairline px-4 py-3.5 active:bg-surface-2">
-            <span className="text-[15px] text-primary">复制建表 SQL 脚本</span>
-            <span className="text-[13px] text-secondary">{copied ? '已复制' : '复制'}</span>
+        <div className="divide-y divide-md-outline-variant overflow-hidden rounded-3xl border border-md-outline-variant bg-md-card">
+          <div onClick={copySql} className="flex cursor-pointer items-center justify-between px-5 py-4 transition hover:bg-md-container/60">
+            <span className="flex items-center gap-3 text-[15px] font-medium text-md-on-surface">
+              <Icon name="content_copy" size={20} className="text-md-secondary" />
+              复制建表 SQL 脚本
+            </span>
+            <span className="text-[13px] font-medium text-md-primary">{copied ? '已复制' : '复制'}</span>
           </div>
-          <div onClick={() => setShowSql(!showSql)} className="flex cursor-pointer items-center justify-between px-4 py-3.5 active:bg-surface-2">
-            <span className="text-[15px] text-primary">查看 SQL 内容</span>
-            <span className="text-[13px] text-secondary">{showSql ? '收起' : '展开'}</span>
+          <div onClick={() => setShowSql(!showSql)} className="flex cursor-pointer items-center justify-between px-5 py-4 transition hover:bg-md-container/60">
+            <span className="text-[15px] font-medium text-md-on-surface">查看 SQL 内容</span>
+            <span className="flex items-center gap-1 text-[13px] text-md-secondary">
+              {showSql ? '收起' : '展开'}
+              <Icon name="keyboard_arrow_down" size={18} className={`transition-transform ${showSql ? 'rotate-180' : ''}`} />
+            </span>
           </div>
           {showSql && (
-            <pre className="max-h-60 overflow-auto border-t border-hairline bg-[#18181B] p-3 text-[11px] leading-relaxed text-zinc-200">{schemaSql}</pre>
+            <pre className="max-h-60 overflow-auto border-t border-md-outline-variant bg-[#131314] p-4 text-[11px] leading-relaxed text-zinc-200">{schemaSql}</pre>
           )}
         </div>
 
-        <div className="overflow-hidden rounded-[10px] bg-surface">
+        <div className="overflow-hidden rounded-3xl border border-md-outline-variant bg-md-card">
           <div
             onClick={() => {
               setDemoMode(true);
               onEnterDemo();
             }}
-            className="flex cursor-pointer items-center justify-between px-4 py-3.5 active:bg-surface-2"
+            className="flex cursor-pointer items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
           >
-            <span className="text-[15px] text-primary">进入演示模式</span>
-            <span className="text-[13px] text-secondary">不连接服务器</span>
+            <span className="text-[15px] font-medium text-md-on-surface">进入演示模式</span>
+            <span className="text-[13px] text-md-secondary">不连接服务器</span>
           </div>
         </div>
       </div>

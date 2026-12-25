@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2 } from 'lucide-react';
 import type { ConversationItem, MessageItem, SupabaseConfig, UserProfile } from './lib/types';
 import { getStoredConfig, isDemoMode, setDemoMode } from './lib/supabaseClient';
 import { DemoBackend, SupabaseBackend, type ChatBackend } from './lib/chatApi';
@@ -16,11 +15,26 @@ import {
   ChatRoomPane,
   ContactsPane,
   ConversationsPane,
+  NavRail,
   ProfilePane,
   TabBar,
   type TabKey,
   type ThemeMode,
 } from './components/ChatViews';
+
+function useIsDesktop(breakpoint = 840): boolean {
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia(`(min-width: ${breakpoint}px)`).matches : false,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia(`(min-width: ${breakpoint}px)`);
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [breakpoint]);
+  return isDesktop;
+}
 
 type Screen = 'loading' | 'onboarding' | 'setup' | 'auth' | 'main';
 
@@ -36,6 +50,7 @@ export function App() {
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [tab, setTab] = useState<TabKey>('chats');
   const [toast, setToast] = useState<string | null>(null);
+  const desktopLayout = useIsDesktop(840);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const t = localStorage.getItem('chat_theme_v1') as ThemeMode | null;
@@ -70,7 +85,7 @@ export function App() {
       const dark = themeMode === 'dark' || (themeMode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
       document.documentElement.classList.toggle('dark', dark);
       const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', dark ? '#0F0F11' : '#F1F1EF');
+      if (meta) meta.setAttribute('content', dark ? '#131314' : '#F8FAFD');
     };
     apply();
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -320,6 +335,7 @@ export function App() {
       await refreshConversations();
     } catch (e: any) {
       showToast(e?.message || '发送失败，请检查网络连接');
+      throw e;
     }
   };
 
@@ -358,9 +374,9 @@ export function App() {
   // Loading splash
   if (screen === 'loading') {
     return (
-      <div className="flex h-full flex-col items-center justify-center bg-app">
-        <Loader2 size={28} className="animate-spin text-brand-500" />
-        <p className="mt-3 text-xs text-secondary">正在初始化 Chat…</p>
+      <div className="flex h-full flex-col items-center justify-center bg-md-surface">
+        <span className="h-8 w-8 animate-spin rounded-full border-[3px] border-md-sel border-t-md-primary" />
+        <p className="mt-3 text-xs text-md-secondary">正在初始化 Chat…</p>
       </div>
     );
   }
@@ -437,74 +453,112 @@ export function App() {
 
   if (!backend || !myProfile) {
     return (
-      <div className="flex h-full items-center justify-center bg-app">
-        <Loader2 size={24} className="animate-spin text-brand-500" />
+      <div className="flex h-full items-center justify-center bg-md-surface">
+        <span className="h-8 w-8 animate-spin rounded-full border-[3px] border-md-sel border-t-md-primary" />
       </div>
     );
   }
 
   const totalUnread = conversations.reduce((acc, c) => acc + c.unreadCount, 0);
+  const isDesktop = desktopLayout;
+  const lobbyConv = displayedConversations.find((c) => c.type === 'group') || displayedConversations[0];
 
-  return (
-    <div className="flex h-full w-full overflow-hidden bg-app text-primary">
-      {/* Left sidebar / mobile primary pane */}
-      <div
-        className={`flex h-full w-full flex-col border-r border-hairline bg-surface md:w-[340px] md:shrink-0 lg:w-[360px] ${
-          activeConvId ? 'hidden md:flex' : 'flex'
-        }`}
-      >
-        <div className="min-h-0 flex-1">
-          {tab === 'chats' && (
-            <ConversationsPane
-              conversations={displayedConversations}
-              activeConvId={activeConvId}
-              myId={myId}
-              isDemo={backend.mode === 'demo'}
-              themeMode={themeMode}
-              onToggleTheme={() => setThemeMode(themeMode === 'dark' ? 'light' : 'dark')}
-              onSelect={handleSelectConversation}
-              onSwitchTab={(t) => setTab(t)}
-            />
-          )}
-          {tab === 'contacts' && (
-            <ContactsPane profiles={profiles} onlineIds={onlineIds} myId={myId} onOpenDirect={handleOpenDirect} />
-          )}
-          {tab === 'me' && (
-            <ProfilePane
-              profile={myProfile}
-              email={backend.getCurrentUserEmail()}
-              backend={backend}
-              isDemo={backend.mode === 'demo'}
-              themeMode={themeMode}
-              onChangeTheme={setThemeMode}
-              onProfileUpdated={(p) => {
-                setMyProfile(p);
-                refreshProfiles();
-              }}
-              onSignOut={handleSignOut}
-              onOpenConfig={openConfigScreen}
-              onReplayOnboarding={handleReplayOnboarding}
-            />
+  const profileNode = (
+    <ProfilePane
+      profile={myProfile}
+      email={backend.getCurrentUserEmail()}
+      backend={backend}
+      isDemo={backend.mode === 'demo'}
+      themeMode={themeMode}
+      onChangeTheme={setThemeMode}
+      onProfileUpdated={(p) => {
+        setMyProfile(p);
+        refreshProfiles();
+      }}
+      onSignOut={handleSignOut}
+      onOpenConfig={openConfigScreen}
+      onReplayOnboarding={handleReplayOnboarding}
+      isDesktop={isDesktop}
+    />
+  );
+
+  const convListNode = (
+    <ConversationsPane
+      conversations={displayedConversations}
+      activeConvId={activeConvId}
+      myId={myId}
+      isDemo={backend.mode === 'demo'}
+      themeMode={themeMode}
+      onToggleTheme={() => setThemeMode(themeMode === 'dark' ? 'light' : 'dark')}
+      onSelect={(id) => {
+        if (tab !== 'chats') setTab('chats');
+        handleSelectConversation(id);
+      }}
+      onSwitchTab={(t) => setTab(t)}
+      isDesktop={isDesktop}
+    />
+  );
+
+  const chatRoomNode = (desktop: boolean) => (
+    <ChatRoomPane
+      conversation={activeConversation}
+      messages={messages}
+      myId={myId}
+      online={activeConversation?.peerOnline || false}
+      onBack={() => {
+        setActiveConvId(null);
+        activeConvRef.current = null;
+      }}
+      onSend={handleSend}
+      isDesktop={desktop}
+      onSelectLobby={() => {
+        if (lobbyConv) handleSelectConversation(lobbyConv.id);
+      }}
+      onOpenContacts={() => setTab('contacts')}
+    />
+  );
+
+  if (isDesktop) {
+    return (
+      <div className="flex h-full w-full overflow-hidden bg-md-surface text-md-on-surface">
+        <NavRail
+          tab={tab}
+          onChange={setTab}
+          unreadTotal={totalUnread}
+          themeMode={themeMode}
+          onToggleTheme={() => setThemeMode(themeMode === 'dark' ? 'light' : 'dark')}
+        />
+        <div className="flex h-full w-[336px] shrink-0 flex-col border-r border-md-outline-variant bg-md-bg">
+          {tab === 'contacts' ? (
+            <ContactsPane profiles={profiles} onlineIds={onlineIds} myId={myId} onOpenDirect={handleOpenDirect} isDesktop />
+          ) : (
+            convListNode
           )}
         </div>
-        <TabBar tab={tab} onChange={setTab} unreadTotal={totalUnread} />
+        <div className="flex h-full min-w-0 flex-1 flex-col bg-md-surface">
+          {tab === 'me' ? profileNode : chatRoomNode(true)}
+        </div>
+        {toast && <Toast msg={toast} />}
       </div>
+    );
+  }
 
-      {/* Right chat pane */}
-      <div className={`h-full min-w-0 flex-1 flex-col ${activeConvId ? 'flex' : 'hidden md:flex'}`}>
-        <ChatRoomPane
-          conversation={activeConversation}
-          messages={messages}
-          myId={myId}
-          online={activeConversation?.peerOnline || false}
-          onBack={() => {
-            setActiveConvId(null);
-            activeConvRef.current = null;
-          }}
-          onSend={handleSend}
-        />
-      </div>
-
+  return (
+    <div className="flex h-full w-full overflow-hidden bg-md-bg text-md-on-surface">
+      {tab === 'chats' && activeConvId ? (
+        <div className="flex h-full w-full flex-col bg-md-surface">{chatRoomNode(false)}</div>
+      ) : (
+        <div className="flex h-full w-full flex-col bg-md-bg">
+          <div className="min-h-0 flex-1">
+            {tab === 'chats' && convListNode}
+            {tab === 'contacts' && (
+              <ContactsPane profiles={profiles} onlineIds={onlineIds} myId={myId} onOpenDirect={handleOpenDirect} />
+            )}
+            {tab === 'me' && profileNode}
+          </div>
+          <TabBar tab={tab} onChange={setTab} unreadTotal={totalUnread} />
+        </div>
+      )}
       {toast && <Toast msg={toast} />}
     </div>
   );

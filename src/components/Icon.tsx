@@ -1,0 +1,131 @@
+import React from 'react';
+import chat_bubble from '@material-symbols/svg-400/rounded/chat.svg?raw';
+import chat_bubble_fill from '@material-symbols/svg-400/rounded/chat-fill.svg?raw';
+import forum from '@material-symbols/svg-400/rounded/forum.svg?raw';
+import forum_fill from '@material-symbols/svg-400/rounded/forum-fill.svg?raw';
+import group from '@material-symbols/svg-400/rounded/group.svg?raw';
+import group_fill from '@material-symbols/svg-400/rounded/group-fill.svg?raw';
+import person from '@material-symbols/svg-400/rounded/person.svg?raw';
+import person_fill from '@material-symbols/svg-400/rounded/person-fill.svg?raw';
+import account_circle from '@material-symbols/svg-400/rounded/account_circle.svg?raw';
+import account_circle_fill from '@material-symbols/svg-400/rounded/account_circle-fill.svg?raw';
+import settings from '@material-symbols/svg-400/rounded/settings.svg?raw';
+import settings_fill from '@material-symbols/svg-400/rounded/settings-fill.svg?raw';
+import search from '@material-symbols/svg-400/rounded/search.svg?raw';
+import add from '@material-symbols/svg-400/rounded/add.svg?raw';
+import add_comment from '@material-symbols/svg-400/rounded/add_comment.svg?raw';
+import send from '@material-symbols/svg-400/rounded/send.svg?raw';
+import send_fill from '@material-symbols/svg-400/rounded/send-fill.svg?raw';
+import arrow_back from '@material-symbols/svg-400/rounded/arrow_back.svg?raw';
+import dark_mode from '@material-symbols/svg-400/rounded/dark_mode.svg?raw';
+import light_mode from '@material-symbols/svg-400/rounded/light_mode.svg?raw';
+import check from '@material-symbols/svg-400/rounded/check.svg?raw';
+import check_circle from '@material-symbols/svg-400/rounded/check_circle.svg?raw';
+import close from '@material-symbols/svg-400/rounded/close.svg?raw';
+import content_copy from '@material-symbols/svg-400/rounded/content_copy.svg?raw';
+import keyboard_arrow_down from '@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw';
+import chevron_right from '@material-symbols/svg-400/rounded/chevron_right.svg?raw';
+import open_in_new from '@material-symbols/svg-400/rounded/open_in_new.svg?raw';
+import notifications_active from '@material-symbols/svg-400/rounded/notifications_active.svg?raw';
+import notifications_active_fill from '@material-symbols/svg-400/rounded/notifications_active-fill.svg?raw';
+import battery_charging_full from '@material-symbols/svg-400/rounded/battery_charging_full.svg?raw';
+import power_settings_new from '@material-symbols/svg-400/rounded/power_settings_new.svg?raw';
+import shield_lock from '@material-symbols/svg-400/rounded/shield_lock.svg?raw';
+import edit from '@material-symbols/svg-400/rounded/edit.svg?raw';
+import logout from '@material-symbols/svg-400/rounded/logout.svg?raw';
+import info from '@material-symbols/svg-400/rounded/info.svg?raw';
+import visibility from '@material-symbols/svg-400/rounded/visibility.svg?raw';
+import visibility_off from '@material-symbols/svg-400/rounded/visibility_off.svg?raw';
+import download from '@material-symbols/svg-400/rounded/download.svg?raw';
+import dns from '@material-symbols/svg-400/rounded/dns.svg?raw';
+import devices from '@material-symbols/svg-400/rounded/devices.svg?raw';
+import android from '@material-symbols/svg-400/rounded/android.svg?raw';
+import mood from '@material-symbols/svg-400/rounded/mood.svg?raw';
+import mark_chat_unread from '@material-symbols/svg-400/rounded/mark_chat_unread.svg?raw';
+
+const RAW_MAP = {
+  chat_bubble,
+  forum,
+  group,
+  person,
+  account_circle,
+  settings,
+  search,
+  add,
+  add_comment,
+  send,
+  arrow_back,
+  dark_mode,
+  light_mode,
+  check,
+  check_circle,
+  close,
+  content_copy,
+  keyboard_arrow_down,
+  chevron_right,
+  open_in_new,
+  notifications_active,
+  battery_charging_full,
+  power_settings_new,
+  shield_lock,
+  edit,
+  logout,
+  info,
+  visibility,
+  visibility_off,
+  download,
+  dns,
+  devices,
+  android,
+  mood,
+  mark_chat_unread,
+} as const;
+
+const FILL_MAP: Partial<Record<IconName, string>> = {
+  chat_bubble: chat_bubble_fill,
+  forum: forum_fill,
+  group: group_fill,
+  person: person_fill,
+  account_circle: account_circle_fill,
+  settings: settings_fill,
+  send: send_fill,
+  notifications_active: notifications_active_fill,
+};
+
+export type IconName = keyof typeof RAW_MAP;
+
+function inner(raw: string): string {
+  return raw.replace(/^<svg[^>]*>/, '').replace(/<\/svg>\s*$/, '');
+}
+
+const NORMAL_INNER = Object.fromEntries(
+  Object.entries(RAW_MAP).map(([k, v]) => [k, inner(v)]),
+) as Record<IconName, string>;
+
+const FILL_INNER = Object.fromEntries(
+  Object.entries(FILL_MAP).map(([k, v]) => [k, inner(v as string)]),
+) as Partial<Record<IconName, string>>;
+
+export const Icon: React.FC<{
+  name: IconName;
+  filled?: boolean;
+  size?: number;
+  className?: string;
+  style?: React.CSSProperties;
+}> = ({ name, filled, size = 22, className = '', style }) => {
+  const html = (filled && FILL_INNER[name]) || NORMAL_INNER[name];
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 -960 960 960"
+      width={size}
+      height={size}
+      fill="currentColor"
+      aria-hidden="true"
+      focusable="false"
+      className={`inline-block shrink-0 select-none ${className}`}
+      style={style}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+};

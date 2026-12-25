@@ -12,6 +12,7 @@ import {
   requestNotificationPermission,
   setKeepAliveEnabled,
 } from '../lib/keepAlive';
+import { Icon } from './Icon';
 
 interface Props {
   sections?: Array<'notification' | 'autostart' | 'battery' | 'service'>;
@@ -79,16 +80,36 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
   const showAll = !sections || sections.length === 0;
   const has = (k: 'notification' | 'autostart' | 'battery' | 'service') => showAll || sections!.includes(k);
 
+  const openAutoStart = async () => {
+    setShowAutoGuide(true);
+    try {
+      const res = await openAutoStartSettings();
+      if (res.fallback) showTip('已打开应用详情页，请在页面内找到自启动选项');
+    } catch {
+      showTip('请前往系统设置的应用管理中开启自启动');
+    }
+    setTimeout(refresh, 800);
+  };
+
   return (
     <div>
-      <div className={bare ? "border-t border-b border-hairline bg-surface" : "overflow-hidden rounded-[10px] bg-surface"}>
+      <div
+        className={
+          bare
+            ? 'overflow-hidden'
+            : 'overflow-hidden rounded-3xl border border-md-outline-variant bg-md-card'
+        }
+      >
         {has('notification') && (
           <Row
             title="消息通知"
             desc="锁屏或切到其他应用时提醒新消息"
             right={
               status?.notificationsEnabled ? (
-                <span className="text-[13px] text-secondary">已开启</span>
+                <span className="flex items-center gap-1.5 text-[13px] font-medium text-md-primary">
+                  <Icon name="check_circle" size={17} filled />
+                  已开启
+                </span>
               ) : (
                 <ActionButton
                   label={busy === 'notif' ? '…' : '去开启'}
@@ -102,8 +123,7 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
                 />
               )
             }
-            onPress={isNativeAndroid && status?.notificationsEnabled ? openNotificationSettings : undefined}
-            last={!isNativeAndroid || !has('autostart')}
+            onClick={isNativeAndroid && status?.notificationsEnabled ? openNotificationSettings : undefined}
           />
         )}
 
@@ -112,23 +132,14 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
             <Row
               title="自启动权限"
               desc={autostartHint(status?.manufacturer || '', status?.brand || '')}
-              right={<ActionButton label="去设置" secondary />}
-              onClick={async () => {
-                setShowAutoGuide(true);
-                try {
-                  const res = await openAutoStartSettings();
-                  if (res.fallback) showTip('已打开应用详情页，请在页面内找到自启动选项');
-                } catch {
-                  showTip('请前往系统设置的应用管理中开启自启动');
-                }
-                setTimeout(refresh, 800);
-              }}
+              right={<ActionButton label="去设置" outlined onClick={openAutoStart} />}
+              onClick={openAutoStart}
             />
             {showAutoGuide && (
-              <div className="border-t border-hairline bg-surface-2 px-4 py-3 text-[12px] leading-relaxed text-secondary">
-                已为你打开系统页面，手动打开开关后返回这里即可。部分机型还需点下方「应用详情」将省电策略设为「无限制」。
-                <button onClick={openAppDetailsSettings} className="ml-2 font-medium text-brand-500">
-                  应用详情 ›
+              <div className="mx-4 mb-3 rounded-2xl bg-md-sel px-4 py-3 text-[12px] leading-relaxed text-md-on-sel">
+                已为你打开系统页面，手动打开开关后返回这里即可。部分机型还需将省电策略设为「无限制」。
+                <button onClick={openAppDetailsSettings} className="ml-2 font-medium underline underline-offset-2">
+                  应用详情
                 </button>
               </div>
             )}
@@ -141,7 +152,10 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
             desc="避免系统清理后台或休眠时断开连接"
             right={
               status?.batteryOptimizationIgnored ? (
-                <span className="text-[13px] text-secondary">已开启</span>
+                <span className="flex items-center gap-1.5 text-[13px] font-medium text-md-primary">
+                  <Icon name="check_circle" size={17} filled />
+                  已开启
+                </span>
               ) : (
                 <ActionButton
                   label={busy === 'battery' ? '…' : '去开启'}
@@ -186,18 +200,17 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
 
         {!isNativeAndroid && has('notification') && (has('autostart') || has('battery') || has('service')) && (
           <Row
-            title="后台保活能力"
-            desc="自启动、电池白名单和常驻服务仅 Android 客户端支持"
-            right={<span className="text-[12px] text-tertiary">仅 App</span>}
-            last
+            title="后台保活与自启动"
+            desc="自启动、电池白名单和常驻服务在 Android 客户端中提供"
+            right={
+              <span className="rounded-full bg-md-container px-3 py-1 text-[12px] font-medium text-md-secondary">仅 App</span>
+            }
           />
         )}
       </div>
 
       {tip && (
-        <div className="mt-2.5 rounded-[8px] bg-surface-2 px-3.5 py-2.5 text-[12px] leading-relaxed text-secondary">
-          {tip}
-        </div>
+        <div className="mt-3 rounded-2xl bg-md-sel px-4 py-2.5 text-[12px] leading-relaxed text-md-on-sel">{tip}</div>
       )}
     </div>
   );
@@ -208,40 +221,37 @@ const Row: React.FC<{
   desc?: string;
   right?: React.ReactNode;
   onClick?: () => void;
-  onPress?: () => void;
-  last?: boolean;
-}> = ({ title, desc, right, onClick, last }) => {
-  const handleClick = onClick;
+}> = ({ title, desc, right, onClick }) => {
   return (
     <div
-      onClick={handleClick}
-      className={`flex items-center justify-between gap-3 px-4 py-3 ${last ? '' : 'border-b border-hairline'} ${
-        handleClick ? 'cursor-pointer active:bg-surface-2' : ''
+      onClick={onClick}
+      className={`flex items-center justify-between gap-3 border-b border-md-outline-variant px-5 py-4 last:border-b-0 ${
+        onClick ? 'cursor-pointer transition-colors hover:bg-md-container/60' : ''
       }`}
     >
       <div className="min-w-0">
-        <div className="text-[15px] text-primary">{title}</div>
-        {desc && <div className="mt-0.5 text-[12px] leading-snug text-secondary">{desc}</div>}
+        <div className="text-[15px] font-medium text-md-on-surface">{title}</div>
+        {desc && <div className="mt-0.5 text-[13px] leading-snug text-md-secondary">{desc}</div>}
       </div>
-      {right && <div className="shrink-0">{right}</div>}
+      {right && <div className="shrink-0" onClick={(e) => onClick && e.stopPropagation()}>{right}</div>}
     </div>
   );
 };
 
-const ActionButton: React.FC<{ label: string; onClick?: (e: React.MouseEvent) => void; secondary?: boolean }> = ({
+const ActionButton: React.FC<{ label: string; onClick?: (e: React.MouseEvent) => void; outlined?: boolean }> = ({
   label,
   onClick,
-  secondary,
+  outlined,
 }) => (
   <button
     onClick={(e) => {
       e.stopPropagation();
       onClick?.(e);
     }}
-    className={`rounded-[7px] px-3 py-1.5 text-[12px] font-medium transition active:opacity-80 ${
-      secondary
-        ? 'border border-strong text-primary'
-        : 'bg-brand-500 text-white'
+    className={`md-btn-transition h-9 rounded-full px-4 text-[13px] font-medium ${
+      outlined
+        ? 'border border-md-outline text-md-primary hover:bg-md-sel/30'
+        : 'bg-md-primary-bg text-md-on-primary hover:opacity-90'
     }`}
   >
     {label}
@@ -250,15 +260,22 @@ const ActionButton: React.FC<{ label: string; onClick?: (e: React.MouseEvent) =>
 
 const ToggleSwitch: React.FC<{ checked: boolean; onChange: (v: boolean) => void }> = ({ checked, onChange }) => (
   <button
+    type="button"
     role="switch"
     aria-checked={checked}
     onClick={() => onChange(!checked)}
-    className={`relative h-[26px] w-[44px] rounded-full transition-colors duration-200 ${checked ? 'bg-brand-500' : 'bg-[#D6D6DA] dark:bg-[#3A3A40]'}`}
+    className={`relative flex h-[32px] w-[52px] shrink-0 items-center rounded-full transition-colors duration-200 ${
+      checked
+        ? 'bg-md-primary-bg'
+        : 'border-2 border-md-outline bg-md-container-high'
+    }`}
   >
     <span
-      className={`absolute top-[2px] h-[22px] w-[22px] rounded-full bg-white transition-transform duration-200 ${
-        checked ? 'translate-x-[20px]' : 'translate-x-[2px]'
+      className={`absolute flex items-center justify-center rounded-full transition-all duration-200 ${
+        checked ? 'left-[24px] h-[24px] w-[24px] bg-white text-[#0b57d0]' : 'left-[6px] h-[16px] w-[16px] bg-md-secondary'
       }`}
-    />
+    >
+      {checked && <Icon name="check" size={16} />}
+    </span>
   </button>
 );
