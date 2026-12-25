@@ -54,7 +54,7 @@ function useIsDesktop(breakpoint = 960): boolean {
 type Screen = 'loading' | 'onboarding' | 'setup' | 'auth' | 'main';
 const DRAFT_PREFIX = 'chat_draft_v1:';
 const PENDING_INVITE_KEY = 'chat_pending_invite_uid';
-const APP_VERSION = '1.4.1';
+const APP_VERSION = '1.4.2';
 
 function shouldShowLandingInitially(): boolean {
   if (typeof window === 'undefined') return false;

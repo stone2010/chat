@@ -138,11 +138,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   realtimeOk,
 }) => {
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
-  const [groupsOpen, setGroupsOpen] = useState(true);
-  const [dmsOpen, setDmsOpen] = useState(true);
-  const [friendsOpen, setFriendsOpen] = useState(true);
-  const [othersOpen, setOthersOpen] = useState(true);
-  const [rightPanelOpen, setRightPanelOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1240 : false));
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [chatQuery, setChatQuery] = useState('');
   const [contactsSyncOpen, setContactsSyncOpen] = useState(false);
@@ -273,8 +269,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
 
   useEffect(() => () => window.clearTimeout(pressTimerRef.current), []);
 
-  const groups = useMemo(() => conversations.filter((c) => c.type === 'group' && (filter === 'all' || c.unreadCount > 0)), [conversations, filter]);
-  const dms = useMemo(() => conversations.filter((c) => c.type === 'direct' && (filter === 'all' || c.unreadCount > 0)), [conversations, filter]);
+  const visibleConvs = conversations.filter((c) => filter === 'all' || c.unreadCount > 0);
 
   // Global search: conversations, contacts, and message content
   const gq = globalQuery.trim().toLowerCase();
@@ -481,7 +476,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
             <div className="min-w-0 flex-1">
               <div className="truncate text-[14px] font-medium text-md-on-surface">{profileLabel(p)}</div>
               <div className="truncate text-[12px] text-md-secondary">
-                {p.remark ? `昵称：${p.username}` : online ? '在线' : p.bio || '离线'}
+                {p.remark ? p.username : online ? '在线' : p.bio || ''}
               </div>
             </div>
           </button>
@@ -539,41 +534,10 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
             <Icon name="chevron_right" size={18} className="text-md-tertiary" />
           )}
         </button>
-        {!isDemo && (
-          <button
-            onClick={() => setContactsSyncOpen(true)}
-            data-testid="desktop-contacts-sync-entry"
-            className="mb-2 flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition hover:bg-md-container"
-          >
-            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-md-sel text-md-primary">
-              <Icon name="contact_mail" size={19} />
-            </span>
-            <span className="flex-1 text-[14px] font-medium text-md-on-surface">邮箱通讯录同步</span>
-            <Icon name="chevron_right" size={18} className="text-md-tertiary" />
-          </button>
-        )}
-
-        {friends.length > 0 && (
-          <div className="mb-2">
-            <button onClick={() => setFriendsOpen((v) => !v)} className="flex w-full items-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-md-secondary">
-              <Icon name="keyboard_arrow_down" size={16} className={`transition-transform ${friendsOpen ? '' : '-rotate-90'}`} />
-              我的好友
-              <span className="ml-auto text-[11px] text-md-tertiary">{friends.length}</span>
-            </button>
-            {friendsOpen && <div className="space-y-0.5">{friends.map((p) => renderRow(p, true))}</div>}
-          </div>
-        )}
-
-        {nonFriends.length > 0 && (
-          <div className="mt-1">
-            <button onClick={() => setOthersOpen((v) => !v)} className="flex w-full items-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-md-secondary">
-              <Icon name="keyboard_arrow_down" size={16} className={`transition-transform ${othersOpen ? '' : '-rotate-90'}`} />
-              其他用户（可添加好友）
-              <span className="ml-auto text-[11px] text-md-tertiary">{nonFriends.length}</span>
-            </button>
-            {othersOpen && <div className="space-y-0.5">{nonFriends.map((p) => renderRow(p, false))}</div>}
-          </div>
-        )}
+        <div className="space-y-0.5">
+          {friends.map((p) => renderRow(p, true))}
+          {nonFriends.map((p) => renderRow(p, false))}
+        </div>
 
         {match.length === 0 && (
           <div className="px-4 pt-12 text-center text-[12px] leading-relaxed text-md-tertiary">
@@ -606,7 +570,6 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
             <Icon name="chat_bubble" size={20} filled />
           </div>
           <span className="text-[20px] font-medium tracking-tight text-md-on-surface">Chat</span>
-          <span className="rounded-md bg-md-container px-1.5 py-0.5 text-[10px] font-medium text-md-secondary">网页版</span>
         </div>
 
         {/* Center global search with Ctrl+K */}
@@ -628,9 +591,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
               <button onClick={() => { setGlobalQuery(''); globalInputRef.current?.focus(); }} aria-label="清空全局搜索" className="text-md-secondary hover:text-md-on-surface">
                 <Icon name="close" size={16} />
               </button>
-            ) : (
-              <kbd className="shrink-0 whitespace-nowrap rounded border border-md-outline-variant bg-md-surface px-1.5 py-0.5 font-sans text-[10px] text-md-tertiary">Ctrl K</kbd>
-            )}
+            ) : null}
           </div>
 
           {globalOpen && gq && (
@@ -725,16 +686,6 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <a
-            href="https://stone2010.github.io/chat/Chat.apk"
-            target="_blank"
-            rel="noreferrer"
-            className="mr-1 hidden h-9 items-center gap-1.5 rounded-full bg-md-container px-3.5 text-[12px] font-medium text-md-on-surface transition hover:bg-md-container-high md:flex"
-            title="下载 Android 客户端"
-          >
-            <Icon name="android" size={17} className="text-md-primary" />
-            下载 App
-          </a>
           <button
             onClick={() => onChangeTheme(themeMode === 'dark' ? 'light' : 'dark')}
             title={themeMode === 'dark' ? '切换浅色模式' : '切换深色模式'}
@@ -785,16 +736,6 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                       修改密码
                     </button>
                   )}
-                  <button
-                    onClick={() => {
-                      setUserMenuOpen(false);
-                      onChangeTheme(themeMode === 'dark' ? 'light' : 'dark');
-                    }}
-                    className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[13px] text-md-on-surface transition hover:bg-md-container"
-                  >
-                    <Icon name={themeMode === 'dark' ? 'light_mode' : 'dark_mode'} size={19} className="text-md-secondary" />
-                    切换深浅色外观
-                  </button>
                   {!isDemo && (
                     <button
                       onClick={() => {
@@ -905,59 +846,12 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
               </div>
 
               <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-                {conversations.length === 0 ? (
-                  <div className="mt-4 rounded-2xl border border-md-outline-variant bg-md-surface p-4 text-center">
-                    <p className="text-[13px] leading-relaxed text-md-secondary">还没有可显示的会话</p>
-                    <button
-                      onClick={onRetryLobby}
-                      className="mt-3 h-9 rounded-full bg-md-sel px-4 text-[12px] font-medium text-md-on-sel hover:opacity-90"
-                    >
-                      重新加入公共大厅
-                    </button>
+                {visibleConvs.length === 0 ? (
+                  <div className="px-4 py-10 text-center text-[12px] text-md-tertiary">
+                    {filter === 'unread' ? '暂无未读消息' : '还没有会话，点上方 + 开始聊天'}
                   </div>
                 ) : (
-                  <>
-                    {groups.length > 0 && (
-                      <div className="mb-2 mt-1">
-                        <button
-                          onClick={() => setGroupsOpen((v) => !v)}
-                          className="flex w-full items-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-md-secondary hover:text-md-on-surface"
-                        >
-                          <Icon name="keyboard_arrow_down" size={17} className={`transition-transform ${groupsOpen ? '' : '-rotate-90'}`} />
-                          <span>群聊</span>
-                          <span className="ml-auto text-[11px] text-md-tertiary">{groups.length}</span>
-                        </button>
-                        {groupsOpen && <div className="mt-1 space-y-0.5">{groups.map(renderConvRow)}</div>}
-                      </div>
-                    )}
-                    {(dms.length > 0 || filter === 'all') && (
-                      <div className="mt-1">
-                        <div className="flex items-center rounded-lg pr-1">
-                          <button
-                            onClick={() => setDmsOpen((v) => !v)}
-                            className="flex flex-1 items-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-md-secondary hover:text-md-on-surface"
-                          >
-                            <Icon name="keyboard_arrow_down" size={17} className={`transition-transform ${dmsOpen ? '' : '-rotate-90'}`} />
-                            <span>私信</span>
-                            <span className="ml-1 text-[11px] text-md-tertiary">{dms.length}</span>
-                          </button>
-                          <button
-                            onClick={() => onChangeTab('contacts')}
-                            title="新建私聊"
-                            aria-label="新建私聊"
-                            className="flex h-7 w-7 items-center justify-center rounded-full text-md-secondary hover:bg-md-container"
-                          >
-                            <Icon name="add" size={16} />
-                          </button>
-                        </div>
-                        {dmsOpen && (
-                          <div className="mt-1 space-y-0.5">
-                            {dms.length > 0 ? dms.map(renderConvRow) : <div className="px-3 py-2 text-[12px] text-md-tertiary">暂无私信，点上方 + 找人聊天</div>}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </>
+                  <div className="space-y-0.5">{visibleConvs.map(renderConvRow)}</div>
                 )}
               </div>
             </>
@@ -965,13 +859,12 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
             renderContactsList()
           )}
 
-          <div className="flex h-9 shrink-0 items-center justify-between border-t border-md-outline-variant bg-md-bg px-4 text-[11px] text-md-secondary">
-            <span className="flex items-center gap-1.5">
-              <span className={`h-1.5 w-1.5 rounded-full ${isDemo || realtimeOk !== false ? 'bg-[#1e8e3e]' : 'bg-md-error'}`} />
-              {isDemo ? '本地演示模式' : realtimeOk !== false ? '实时连接正常' : '连接已断开，重连中…'}
-            </span>
-            <span>{onlineIds.size} 人在线</span>
-          </div>
+          {!isDemo && realtimeOk === false && (
+            <div className="flex h-8 shrink-0 items-center justify-center gap-1.5 border-t border-md-outline-variant text-[11px] text-md-error">
+              <span className="h-1.5 w-1.5 rounded-full bg-md-error" />
+              连接已断开，正在重连…
+            </div>
+          )}
         </aside>
 
         {/* Center Main Pane */}
@@ -1009,52 +902,17 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
               </div>
             </>
           ) : !activeConversation ? (
-            <div className="min-h-0 flex-1 overflow-y-auto bg-md-surface px-10 py-12">
-              <div className="mx-auto max-w-4xl">
-                <h1 className="text-[30px] font-normal tracking-tight text-md-on-surface">欢迎使用 Chat</h1>
-                <p className="mt-2 text-[15px] text-md-secondary">选择一个会话开始聊天，或从下方快速开始。</p>
-                <div className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-3">
-                  <div className="flex flex-col rounded-3xl border border-md-outline-variant bg-md-container p-6">
-                    <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-md-sel text-md-primary">
-                      <Icon name="forum" size={24} />
-                    </div>
-                    <div className="mt-4 text-[16px] font-medium text-md-on-surface">公共大厅</div>
-                    <p className="mt-1.5 flex-1 text-[13px] leading-relaxed text-md-secondary">进入公共群组，和在线用户一起交流。</p>
-                    <button
-                      onClick={onRetryLobby}
-                      className="mt-5 h-9 self-start rounded-full bg-md-sel px-4 text-[13px] font-medium text-md-on-sel hover:opacity-90"
-                    >
-                      加入大厅
-                    </button>
-                  </div>
-                  <div className="flex flex-col rounded-3xl border border-md-outline-variant bg-md-container p-6">
-                    <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-md-sel text-md-primary">
-                      <Icon name="person" size={24} />
-                    </div>
-                    <div className="mt-4 text-[16px] font-medium text-md-on-surface">发起私聊</div>
-                    <p className="mt-1.5 flex-1 text-[13px] leading-relaxed text-md-secondary">当前有 {onlineOthers.length} 位用户在线，也可以给好友设置专属备注。</p>
-                    <button
-                      onClick={() => onChangeTab('contacts')}
-                      className="mt-5 h-9 self-start rounded-full bg-md-sel px-4 text-[13px] font-medium text-md-on-sel hover:opacity-90"
-                    >
-                      选择联系人
-                    </button>
-                  </div>
-                  <div className="flex flex-col rounded-3xl border border-md-outline-variant bg-md-container p-6">
-                    <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-md-sel text-md-primary">
-                      <Icon name="group_add" size={24} />
-                    </div>
-                    <div className="mt-4 text-[16px] font-medium text-md-on-surface">创建群聊</div>
-                    <p className="mt-1.5 flex-1 text-[13px] leading-relaxed text-md-secondary">勾选联系人建立专属群聊，支持群公告与成员邀请。</p>
-                    <button
-                      onClick={() => onOpenGroupPicker('create')}
-                      className="mt-5 h-9 self-start rounded-full bg-md-sel px-4 text-[13px] font-medium text-md-on-sel hover:opacity-90"
-                    >
-                      新建群聊
-                    </button>
-                  </div>
-                </div>
+            <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-md-surface px-6 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-md-container text-md-primary">
+                <Icon name="chat_bubble" size={28} filled />
               </div>
+              <p className="mt-4 text-[15px] text-md-secondary">选择一个会话开始聊天</p>
+              <button
+                onClick={onRetryLobby}
+                className="mt-5 h-9 rounded-full bg-md-container px-5 text-[13px] font-medium text-md-on-surface transition hover:bg-md-container-high"
+              >
+                进入公共大厅
+              </button>
             </div>
           ) : (
             <>
@@ -1070,25 +928,19 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <h1 className="truncate text-[16px] font-medium text-md-on-surface">{activeConversation.name}</h1>
-                      {activeConversation.type === 'group' && (
-                        <span className="rounded-md bg-md-container px-1.5 py-0.5 text-[10px] font-medium text-md-secondary">群聊</span>
-                      )}
                       {activeConversation.pinned && <Icon name="pin" size={14} className="text-md-primary" />}
                       {activeConversation.muted && <Icon name="notifications_off" size={15} className="text-md-tertiary" />}
                     </div>
                     <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-md-secondary">
                       {activeConversation.type === 'group' ? (
-                        <span>{activeConvMembers.length || activeConversation.memberCount || ''} 位成员 · 实时同步</span>
+                        <span>{activeConvMembers.length || activeConversation.memberCount || 0} 位成员</span>
                       ) : activeConversation.peerOnline ? (
                         <>
                           <span className="h-1.5 w-1.5 rounded-full bg-[#1e8e3e]" />
-                          <span>对方在线</span>
-                          {activeConversation.peerUsername && activeConversation.name !== activeConversation.peerUsername && (
-                            <span className="ml-1 text-md-tertiary">（昵称：{activeConversation.peerUsername}）</span>
-                          )}
+                          <span>在线</span>
                         </>
                       ) : (
-                        <span>对方离线{activeConversation.peerUsername && activeConversation.name !== activeConversation.peerUsername ? ` · 昵称：${activeConversation.peerUsername}` : ''}</span>
+                        <span>离线</span>
                       )}
                     </div>
                   </div>
@@ -1178,20 +1030,6 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                       </button>
                     </div>
                   )}
-                  <div className="mb-6 flex items-start gap-4 rounded-3xl bg-md-container p-5">
-                    <Avatar name={activeConversation.name} url={activeConversation.avatarUrl} size={44} group={activeConversation.type === 'group'} />
-                    <div>
-                      <div className="text-[15px] font-medium text-md-on-surface">
-                        {activeConversation.type === 'group' ? `# ${activeConversation.name}` : `与 ${activeConversation.name} 的私聊`}
-                      </div>
-                      <p className="mt-1 text-[12px] leading-relaxed text-md-secondary">
-                        {activeConversation.type === 'group'
-                          ? '支持回复引用、表情回应、图片与文件发送；右键或长按消息可撤回（2 分钟内）与复制。点击右侧成员头像可查看资料或私聊。'
-                          : '支持消息撤回、回复引用、图片文件发送。右键会话列表可设置好友备注、置顶或免打扰。'}
-                      </p>
-                    </div>
-                  </div>
-
                   {visibleMessages.length === 0 ? (
                     <div className="py-16 text-center text-[13px] text-md-tertiary">{chatQuery ? '没有匹配的消息' : '暂时还没有消息，发送第一条消息吧'}</div>
                   ) : (
@@ -1384,7 +1222,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                             doSend();
                           }
                         }}
-                        placeholder={replyTarget ? '回复消息…' : '发消息…（可直接 Ctrl+V 粘贴截图）'}
+                        placeholder={replyTarget ? '回复消息…' : '发消息…'}
                         className="max-h-[140px] min-h-[48px] w-full resize-none bg-transparent px-5 pt-3.5 pb-1 text-[14px] leading-6 text-md-on-surface placeholder:text-md-tertiary"
                       />
                       <div className="flex items-center justify-between px-3 pb-2.5">
@@ -1422,7 +1260,6 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                           </button>
                         </div>
                         <div className="flex items-center gap-3">
-                          <span className="hidden text-[11px] text-md-tertiary lg:inline">Enter 发送 · Shift + Enter 换行</span>
                           <button
                             type="button"
                             onClick={doSend}
@@ -1504,9 +1341,6 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                     <span className="text-[13px] text-md-on-surface">查看个人资料 / 好友管理</span>
                     <Icon name="chevron_right" size={18} className="text-md-secondary" />
                   </button>
-                  <div className="rounded-2xl bg-md-container/70 p-3.5 text-[12px] leading-relaxed text-md-secondary">
-                    右键左侧会话列表可以置顶、开启消息免打扰、标为未读或删除会话（不影响对方记录）。
-                  </div>
                 </div>
               ) : (
                 <div className="p-4">
