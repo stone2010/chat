@@ -50,6 +50,7 @@ export function App() {
   const screenRef = useRef<Screen>('loading');
   const toastTimerRef = useRef<number | undefined>(undefined);
   const convRefreshTimerRef = useRef<number | undefined>(undefined);
+  const localReadAtRef = useRef<Map<string, number>>(new Map());
 
   activeConvRef.current = activeConvId;
   myProfileRef.current = myProfile;
@@ -77,16 +78,42 @@ export function App() {
     return () => mq.removeEventListener('change', apply);
   }, [themeMode]);
 
+  const applyLocalReadFloor = useCallback((list: ConversationItem[]) => {
+    const floors = localReadAtRef.current;
+    if (floors.size === 0) return list;
+    return list.map((c) => {
+      const floor = floors.get(c.id);
+      if (!floor) return c;
+      const lastMsgTime = c.lastMessage ? new Date(c.lastMessage.created_at).getTime() : 0;
+      if (lastMsgTime > floor) {
+        // A genuinely newer message arrived after our local read marker; stop overriding.
+        floors.delete(c.id);
+        return c;
+      }
+      return { ...c, unreadCount: 0, lastReadAt: new Date(floor).toISOString() };
+    });
+  }, []);
+
+  const markReadLocally = useCallback((convId: string, extraFloorMs = 0) => {
+    const knownLast = convsRef.current.find((c) => c.id === convId)?.lastMessage?.created_at;
+    const knownLastMs = knownLast ? new Date(knownLast).getTime() : 0;
+    const floor = Math.max(Date.now(), knownLastMs + 1, extraFloorMs);
+    localReadAtRef.current.set(convId, floor);
+    setConversations((prev) =>
+      prev.map((c) => (c.id === convId ? { ...c, unreadCount: 0, lastReadAt: new Date(floor).toISOString() } : c)),
+    );
+  }, []);
+
   const refreshConversations = useCallback(async () => {
     const b = backendRef.current;
     if (!b || screenRef.current !== 'main') return;
     try {
       const list = await b.loadConversations();
-      setConversations(list);
+      setConversations(applyLocalReadFloor(list));
     } catch (e) {
       console.warn('refreshConversations', e);
     }
-  }, []);
+  }, [applyLocalReadFloor]);
 
   const refreshProfiles = useCallback(async () => {
     const b = backendRef.current;
@@ -113,17 +140,21 @@ export function App() {
     activeConvRef.current = convId;
     setActiveConvId(convId);
     setTab('chats');
+    markReadLocally(convId);
     try {
       await b.markRead(convId);
       const msgs = await b.loadMessages(convId);
       if (activeConvRef.current === convId) setMessages(msgs);
+      const maxMsgMs = msgs.reduce((acc, m) => Math.max(acc, new Date(m.created_at).getTime()), 0);
+      markReadLocally(convId, maxMsgMs + 1);
       await refreshConversations();
     } catch (e) {
       console.warn('openConversationById', e);
     }
-  }, [refreshConversations]);
+  }, [refreshConversations, markReadLocally]);
 
   const setupBackendSession = useCallback(async (b: ChatBackend) => {
+    localReadAtRef.current.clear();
     backendRef.current = b;
     setBackend(b);
     const profile = await b.getMyProfile();
@@ -182,6 +213,7 @@ export function App() {
         if (msg.conversation_id === activeConvRef.current) {
           setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
           if (!document.hidden) {
+            markReadLocally(msg.conversation_id, msg.created_at ? new Date(msg.created_at).getTime() + 1 : 0);
             backend.markRead(msg.conversation_id).then(() => refreshConversations()).catch(() => undefined);
           }
         }
@@ -197,7 +229,7 @@ export function App() {
       onPresenceChange: (ids) => setOnlineIds(ids),
     });
     return unsubscribe;
-  }, [screen, backend, refreshConversations, scheduleConversationsRefresh]);
+  }, [screen, backend, refreshConversations, scheduleConversationsRefresh, markReadLocally]);
 
   // Resume / focus / online handlers to catch up missed messages
   useEffect(() => {
@@ -266,11 +298,14 @@ export function App() {
     setActiveConvId(id);
     activeConvRef.current = id;
     setTab('chats');
+    markReadLocally(id);
     if (!backend) return;
     try {
       const msgs = await backend.loadMessages(id);
       if (activeConvRef.current === id) setMessages(msgs);
       await backend.markRead(id);
+      const maxMsgMs = msgs.reduce((acc, m) => Math.max(acc, new Date(m.created_at).getTime()), 0);
+      markReadLocally(id, maxMsgMs + 1);
       await refreshConversations();
     } catch (e: any) {
       showToast(e?.message || '加载消息失败');
@@ -302,6 +337,7 @@ export function App() {
   const handleSignOut = async () => {
     if (!backend) return;
     await backend.signOut();
+    localReadAtRef.current.clear();
     setConversations([]);
     setMessages([]);
     setActiveConvId(null);
@@ -461,7 +497,10 @@ export function App() {
           messages={messages}
           myId={myId}
           online={activeConversation?.peerOnline || false}
-          onBack={() => setActiveConvId(null)}
+          onBack={() => {
+            setActiveConvId(null);
+            activeConvRef.current = null;
+          }}
           onSend={handleSend}
         />
       </div>
@@ -472,7 +511,7 @@ export function App() {
 }
 
 const Toast: React.FC<{ msg: string }> = ({ msg }) => (
-  <div className="animate-fadeUp pointer-events-none fixed top-6 left-1/2 z-50 w-[88%] max-w-sm -translate-x-1/2 rounded-lg bg-black/85 px-3.5 py-2.5 text-center text-xs leading-relaxed text-white dark:bg-white/90 dark:text-black">
+  <div className="animate-fadeIn pointer-events-none fixed top-6 left-1/2 z-50 w-[88%] max-w-sm -translate-x-1/2 rounded-lg bg-black/85 px-3.5 py-2.5 text-center text-xs leading-relaxed text-white dark:bg-white/90 dark:text-black">
     {msg}
   </div>
 );

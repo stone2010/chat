@@ -493,7 +493,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
             className="flex w-full items-center justify-between px-4 py-3.5 text-left active:bg-surface-2"
           >
             <span className="text-[15px] text-primary">关于</span>
-            <span className="text-[13px] text-secondary">v1.0.0</span>
+            <span className="text-[13px] text-secondary">v1.0.1</span>
           </a>
         </div>
 
