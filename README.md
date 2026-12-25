@@ -18,7 +18,14 @@
 - **内置 Supabase 配置向导**：无需写死密钥，首次打开可在应用内直接粘贴 Supabase `URL` 和 `anon public key`，一键复制完整建表 SQL；也内置了 **Demo 演示模式** 供即时预览。
 - **安全 RLS**：所有表启用行级安全策略，私聊仅会话成员可见，防递归策略函数。
 
-## 接入你的 Supabase（2 分钟）
+## 当前默认后端（已预置，可直接用）
+
+应用已预置 Supabase 项目 `https://bbfxexlojtsnbzlidnvg.supabase.co`（公开 publishable key），**开箱即可注册/匿名登录聊天**，无需手动填写。
+- 该 Supabase 实例同时存在另一个旧项目 SecureChat 的数据。为保证**并行共存互不影响**，本应用的全部表、函数、触发器统一使用 `chat_` 前缀（`chat_profiles`、`chat_messages` 等），旧项目的表与触发器保持原样未动。
+- 已在该项目上开启：邮箱注册免邮件确认直接登录（`mailer_autoconfirm = true`）与匿名登录（`external_anonymous_users_enabled = true`）。
+- 如需换成你自己的新 Supabase 项目，可在应用内「我的 → Supabase 连接设置」中填写新 URL 与 Key，或按下方步骤初始化新实例。
+
+## 接入你自己的 Supabase（可选，约 2 分钟）
 
 1. 打开 [supabase.com](https://supabase.com) 免费创建一个项目。
 2. 进入 **SQL Editor → New query**，复制本仓库 [`supabase/schema.sql`](./supabase/schema.sql) 的全部内容并点击 **Run**。

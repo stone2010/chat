@@ -111,12 +111,12 @@ export class SupabaseBackend implements ChatBackend {
 
   private async ensureMyProfileExists(user: User) {
     const metaName = (user.user_metadata?.username as string | undefined) || user.email?.split('@')[0] || `用户_${user.id.slice(0, 4)}`;
-    const { error } = await this.client.from('profiles').upsert(
+    const { error } = await this.client.from('chat_profiles').upsert(
       { id: user.id, username: metaName },
       { onConflict: 'id', ignoreDuplicates: true },
     );
     if (error) console.warn('ensureMyProfileExists', error.message);
-    await this.client.rpc('join_lobby').then(() => undefined, () => undefined);
+    await this.client.rpc('chat_join_lobby').then(() => undefined, () => undefined);
   }
 
   async signOut(): Promise<void> {
@@ -127,7 +127,7 @@ export class SupabaseBackend implements ChatBackend {
 
   async getMyProfile(): Promise<UserProfile | null> {
     const uid = await this.ensureUser();
-    const { data, error } = await this.client.from('profiles').select('*').eq('id', uid).maybeSingle();
+    const { data, error } = await this.client.from('chat_profiles').select('*').eq('id', uid).maybeSingle();
     if (!error && data) return data as UserProfile;
     const fallback: UserProfile = {
       id: uid,
@@ -135,19 +135,19 @@ export class SupabaseBackend implements ChatBackend {
       bio: '',
       avatar_color: '#2E52FF',
     };
-    await this.client.from('profiles').upsert(fallback, { onConflict: 'id' });
+    await this.client.from('chat_profiles').upsert(fallback, { onConflict: 'id' });
     return fallback;
   }
 
   async updateMyProfile(patch: Partial<Pick<UserProfile, 'username' | 'bio'>>): Promise<UserProfile> {
     const uid = await this.ensureUser();
-    const { data, error } = await this.client.from('profiles').update(patch).eq('id', uid).select().single();
+    const { data, error } = await this.client.from('chat_profiles').update(patch).eq('id', uid).select().single();
     if (error) throw new Error(error.message);
     return data as UserProfile;
   }
 
   private async refreshProfiles(): Promise<Map<string, UserProfile>> {
-    const { data } = await this.client.from('profiles').select('id, username, bio, avatar_color');
+    const { data } = await this.client.from('chat_profiles').select('id, username, bio, avatar_color');
     if (data) {
       this.profilesCache = new Map((data as UserProfile[]).map((p) => [p.id, p]));
     }
@@ -164,7 +164,7 @@ export class SupabaseBackend implements ChatBackend {
     const profileMap = await this.refreshProfiles();
 
     const { data: myMemberships, error: mErr } = await this.client
-      .from('conversation_members')
+      .from('chat_conversation_members')
       .select('conversation_id, last_read_at')
       .eq('user_id', uid);
     if (mErr) throw new Error(mErr.message);
@@ -177,13 +177,13 @@ export class SupabaseBackend implements ChatBackend {
     }
     if (convIds.length === 0) return [];
 
-    const { data: convs } = await this.client.from('conversations').select('id, type, name, created_at').in('id', convIds);
+    const { data: convs } = await this.client.from('chat_conversations').select('id, type, name, created_at').in('id', convIds);
     const { data: allMembers } = await this.client
-      .from('conversation_members')
+      .from('chat_conversation_members')
       .select('conversation_id, user_id')
       .in('conversation_id', convIds);
     const { data: recentMsgs } = await this.client
-      .from('messages')
+      .from('chat_messages')
       .select('id, conversation_id, sender_id, content, created_at')
       .in('conversation_id', convIds)
       .order('created_at', { ascending: false })
@@ -263,7 +263,7 @@ export class SupabaseBackend implements ChatBackend {
     await this.ensureUser();
     const profileMap = await this.refreshProfiles();
     const { data, error } = await this.client
-      .from('messages')
+      .from('chat_messages')
       .select('id, conversation_id, sender_id, content, created_at')
       .eq('conversation_id', conversationId)
       .order('created_at', { ascending: true })
@@ -279,7 +279,7 @@ export class SupabaseBackend implements ChatBackend {
   async sendMessage(conversationId: string, content: string): Promise<MessageItem> {
     const uid = await this.ensureUser();
     const { data, error } = await this.client
-      .from('messages')
+      .from('chat_messages')
       .insert({ conversation_id: conversationId, sender_id: uid, content: content.trim() })
       .select()
       .single();
@@ -293,7 +293,7 @@ export class SupabaseBackend implements ChatBackend {
   async markRead(conversationId: string): Promise<void> {
     const uid = await this.ensureUser();
     await this.client
-      .from('conversation_members')
+      .from('chat_conversation_members')
       .update({ last_read_at: new Date().toISOString() })
       .eq('conversation_id', conversationId)
       .eq('user_id', uid);
@@ -301,43 +301,70 @@ export class SupabaseBackend implements ChatBackend {
 
   async openDirectChat(peerId: string): Promise<string> {
     await this.ensureUser();
-    const { data, error } = await this.client.rpc('open_direct_chat', { peer_id: peerId });
+    const { data, error } = await this.client.rpc('chat_open_direct_chat', { peer_id: peerId });
     if (error) throw new Error(error.message);
     return data as string;
   }
 
   subscribe(cb: BackendCallbacks): () => void {
     const uid = this.userId;
-    const channel = this.client
-      .channel('chat-realtime-hub', {
-        config: { presence: { key: uid || 'anon' } },
-      })
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, async (payload) => {
-        const raw = payload.new as MessageItem;
-        await this.refreshProfiles();
-        const sender = this.profilesCache.get(raw.sender_id);
-        cb.onMessage({
-          ...raw,
-          sender_name: sender?.username || '好友',
-          sender_color: sender?.avatar_color || '#2E52FF',
+    let disposed = false;
+    let channel: ReturnType<SupabaseClient['channel']> | null = null;
+
+    const start = async () => {
+      // Important: pass the user's JWT to Realtime before joining so that RLS policies
+      // using auth.uid() are evaluated as the signed-in user (not the public anon role).
+      try {
+        const { data } = await this.client.auth.getSession();
+        const token = data.session?.access_token;
+        if (token) await this.client.realtime.setAuth(token);
+      } catch (e) {
+        console.warn('realtime.setAuth failed', e);
+      }
+      if (disposed) return;
+
+      channel = this.client
+        .channel('chat-realtime-hub', {
+          config: { presence: { key: uid || 'anon' } },
+        })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, async (payload) => {
+          const raw = payload.new as MessageItem;
+          await this.refreshProfiles();
+          const sender = this.profilesCache.get(raw.sender_id);
+          cb.onMessage({
+            ...raw,
+            sender_name: sender?.username || '好友',
+            sender_color: sender?.avatar_color || '#2E52FF',
+          });
+          cb.onDirectoryChange();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_profiles' }, () => {
+          this.refreshProfiles().then(() => cb.onDirectoryChange());
+        })
+        .on('presence', { event: 'sync' }, () => {
+          if (!channel) return;
+          const state = channel.presenceState();
+          cb.onPresenceChange(new Set(Object.keys(state).filter((k) => k !== 'anon')));
+        })
+        .subscribe((status) => {
+          if (status === 'SUBSCRIBED' && uid && channel) {
+            channel.track({ online_at: new Date().toISOString() }).catch(() => undefined);
+          }
         });
-        cb.onDirectoryChange();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, () => {
-        this.refreshProfiles().then(() => cb.onDirectoryChange());
-      })
-      .on('presence', { event: 'sync' }, () => {
-        const state = channel.presenceState();
-        cb.onPresenceChange(new Set(Object.keys(state).filter((k) => k !== 'anon')));
-      })
-      .subscribe((status) => {
-        if (status === 'SUBSCRIBED' && uid) {
-          channel.track({ online_at: new Date().toISOString() }).catch(() => undefined);
-        }
-      });
+    };
+
+    start();
+
+    const { data: authSub } = this.client.auth.onAuthStateChange((event, session) => {
+      if ((event === 'TOKEN_REFRESHED' || event === 'SIGNED_IN') && session?.access_token) {
+        this.client.realtime.setAuth(session.access_token).catch(() => undefined);
+      }
+    });
 
     return () => {
-      this.client.removeChannel(channel);
+      disposed = true;
+      authSub.subscription.unsubscribe();
+      if (channel) this.client.removeChannel(channel);
     };
   }
 }
@@ -346,7 +373,7 @@ export async function testSupabaseConnection(cfg: SupabaseConfig): Promise<{ ok:
   try {
     saveSupabaseConfig(cfg);
     const client = getSupabaseClient(cfg);
-    const { error } = await client.from('profiles').select('id', { count: 'exact', head: true });
+    const { error } = await client.from('chat_profiles').select('id', { count: 'exact', head: true });
     if (!error) {
       return { ok: true, schemaReady: true, message: '连接成功，数据库表已就绪！' };
     }

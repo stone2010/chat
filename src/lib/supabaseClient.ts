@@ -19,7 +19,12 @@ export function getStoredConfig(): SupabaseConfig | null {
   if (envUrl && envKey && !envUrl.includes('your-project')) {
     return normalizeConfig({ url: envUrl, anonKey: envKey });
   }
-  return null;
+  // Default project pre-configured for out-of-the-box usage.
+  // This is a public publishable key (equivalent to anon key) intended for browser clients.
+  return {
+    url: 'https://bbfxexlojtsnbzlidnvg.supabase.co',
+    anonKey: 'sb_publishable_QeK3aWjo-8xWJkb52_Izqw_GnZABhLp',
+  };
 }
 
 export function normalizeConfig(cfg: SupabaseConfig): SupabaseConfig {
