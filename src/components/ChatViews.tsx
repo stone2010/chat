@@ -1,9 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { ConversationItem, MessageItem, UserProfile } from '../lib/types';
+import { formatMessagePreview } from '../lib/types';
 import type { ChatBackend } from '../lib/chatApi';
 import { Avatar } from './Avatar';
 import { PermissionCenter } from './PermissionCenter';
 import { Icon, type IconName } from './Icon';
+import {
+  EMOJI_LIST,
+  MessageBody,
+  MessageMenu,
+  ReactionPills,
+  profileLabel,
+} from './ChatExtras';
 
 export type TabKey = 'chats' | 'contacts' | 'me';
 export type ThemeMode = 'light' | 'dark' | 'system';
@@ -36,13 +44,22 @@ export function formatDayLabel(iso: string): string {
 }
 
 function shouldGroupWithPrev(prev: MessageItem | undefined, cur: MessageItem): boolean {
-  if (!prev || prev.sender_id !== cur.sender_id) return false;
+  if (!prev || prev.sender_id !== cur.sender_id || prev.recalled || cur.recalled) return false;
   return new Date(cur.created_at).getTime() - new Date(prev.created_at).getTime() < 5 * 60 * 1000;
 }
 
 function shouldShowTimeSeparator(prev: MessageItem | undefined, cur: MessageItem): boolean {
   if (!prev) return true;
   return new Date(cur.created_at).getTime() - new Date(prev.created_at).getTime() > 5 * 60 * 1000;
+}
+
+function jumpToMsg(id: string) {
+  const el = document.getElementById(`msg-${id}`);
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('ring-2', 'ring-md-primary', 'rounded-2xl');
+    window.setTimeout(() => el.classList.remove('ring-2', 'ring-md-primary', 'rounded-2xl'), 1600);
+  }
 }
 
 interface ConversationsPaneProps {
@@ -55,6 +72,9 @@ interface ConversationsPaneProps {
   onSelect: (id: string) => void;
   onSwitchTab: (t: TabKey) => void;
   isDesktop?: boolean;
+  drafts?: Record<string, string>;
+  onOpenConvMenu?: (conv: ConversationItem, x: number, y: number) => void;
+  onCreateGroup?: () => void;
 }
 
 export const ConversationsPane: React.FC<ConversationsPaneProps> = ({
@@ -66,10 +86,19 @@ export const ConversationsPane: React.FC<ConversationsPaneProps> = ({
   onSelect,
   onSwitchTab,
   isDesktop,
+  drafts = {},
+  onOpenConvMenu,
+  onCreateGroup,
 }) => {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'unread' | 'direct'>('all');
+  const [plusOpen, setPlusOpen] = useState(false);
+  const pressTimerRef = useRef<number | undefined>(undefined);
+  const longPressRef = useRef(false);
+  const startPtRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const q = query.trim().toLowerCase();
+
+  useEffect(() => () => window.clearTimeout(pressTimerRef.current), []);
 
   const filtered = conversations.filter((c) => {
     if (filter === 'unread' && c.unreadCount === 0) return false;
@@ -94,14 +123,45 @@ export const ConversationsPane: React.FC<ConversationsPaneProps> = ({
                 <Icon name={themeMode === 'dark' ? 'light_mode' : 'dark_mode'} size={21} />
               </button>
             )}
-            <button
-              onClick={() => onSwitchTab('contacts')}
-              title="发起聊天"
-              aria-label="发起聊天"
-              className="flex h-10 w-10 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container"
-            >
-              <Icon name="add_comment" size={22} />
-            </button>
+            <div className="relative">
+              <button
+                onClick={() => setPlusOpen((v) => !v)}
+                title="发起聊天或建群"
+                aria-label="发起聊天"
+                className="flex h-10 w-10 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container"
+              >
+                <Icon name="add" size={24} />
+              </button>
+              {plusOpen && (
+                <>
+                  <div className="fixed inset-0 z-30" onClick={() => setPlusOpen(false)} />
+                  <div className="absolute top-11 right-0 z-40 w-40 rounded-2xl border border-md-outline-variant bg-md-surface p-1.5 shadow-xl">
+                    <button
+                      onClick={() => {
+                        setPlusOpen(false);
+                        onSwitchTab('contacts');
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13px] text-md-on-surface hover:bg-md-container"
+                    >
+                      <Icon name="person_add" size={18} className="text-md-secondary" />
+                      发起私聊
+                    </button>
+                    {onCreateGroup && (
+                      <button
+                        onClick={() => {
+                          setPlusOpen(false);
+                          onCreateGroup();
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13px] text-md-on-surface hover:bg-md-container"
+                      >
+                        <Icon name="group_add" size={18} className="text-md-secondary" />
+                        创建群聊
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
 
@@ -160,43 +220,84 @@ export const ConversationsPane: React.FC<ConversationsPaneProps> = ({
             {filtered.map((c) => {
               const selected = isDesktop && activeConvId === c.id;
               const unread = c.unreadCount > 0;
-              const preview = c.lastMessage
-                ? `${c.type === 'group' ? `${c.lastMessage.sender_name || ''}: ` : ''}${c.lastMessage.content}`
-                : c.type === 'group'
-                  ? `${c.memberCount || 0} 位成员`
-                  : '开始对话吧';
+              const draft = (drafts[c.id] || '').trim();
+              const preview = draft
+                ? `【草稿】${draft}`
+                : c.lastMessage
+                  ? `${c.type === 'group' ? `${c.lastMessage.sender_name || ''}: ` : ''}${formatMessagePreview(c.lastMessage)}`
+                  : c.type === 'group'
+                    ? `${c.memberCount || 0} 位成员`
+                    : '开始对话吧';
               return (
                 <button
                   key={c.id}
-                  onClick={() => onSelect(c.id)}
-                  className={`flex w-full items-center gap-3 rounded-2xl px-3 py-3 text-left transition-colors ${
+                  onContextMenu={(e) => {
+                    if (!onOpenConvMenu) return;
+                    e.preventDefault();
+                    onOpenConvMenu(c, e.clientX, e.clientY);
+                  }}
+                  onPointerDown={(e) => {
+                    if (!onOpenConvMenu) return;
+                    longPressRef.current = false;
+                    startPtRef.current = { x: e.clientX, y: e.clientY };
+                    window.clearTimeout(pressTimerRef.current);
+                    pressTimerRef.current = window.setTimeout(() => {
+                      longPressRef.current = true;
+                      onOpenConvMenu(c, startPtRef.current.x, startPtRef.current.y);
+                    }, 480);
+                  }}
+                  onPointerMove={(e) => {
+                    if (Math.abs(e.clientX - startPtRef.current.x) > 10 || Math.abs(e.clientY - startPtRef.current.y) > 10) {
+                      window.clearTimeout(pressTimerRef.current);
+                    }
+                  }}
+                  onPointerUp={() => window.clearTimeout(pressTimerRef.current)}
+                  onPointerCancel={() => window.clearTimeout(pressTimerRef.current)}
+                  onPointerLeave={() => window.clearTimeout(pressTimerRef.current)}
+                  onClick={() => {
+                    if (longPressRef.current) {
+                      longPressRef.current = false;
+                      return;
+                    }
+                    onSelect(c.id);
+                  }}
+                  className={`flex w-full select-none items-center gap-3 rounded-2xl px-3 py-3 text-left transition-colors ${
                     selected ? 'bg-md-sel text-md-on-sel' : 'hover:bg-md-container'
                   }`}
                 >
-                  <Avatar
-                    name={c.name}
-                    size={46}
-                    group={c.type === 'group'}
-                    online={c.type === 'direct' ? !!c.peerOnline : undefined}
-                  />
+                  <Avatar name={c.name} url={c.avatarUrl} size={46} group={c.type === 'group'} online={c.type === 'direct' ? !!c.peerOnline : undefined} />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-baseline justify-between gap-2">
-                      <span className={`truncate text-[15px] ${unread ? 'font-semibold' : 'font-medium'} ${selected ? 'text-md-on-sel' : 'text-md-on-surface'}`}>
-                        {c.name}
+                      <span className="flex min-w-0 items-center gap-1">
+                        <span className={`truncate text-[15px] ${unread ? 'font-semibold' : 'font-medium'} ${selected ? 'text-md-on-sel' : 'text-md-on-surface'}`}>
+                          {c.name}
+                        </span>
+                        {c.pinned && <Icon name="pin" size={13} className="shrink-0 text-md-primary" />}
+                        {c.muted && <Icon name="notifications_off" size={14} className="shrink-0 text-md-tertiary" />}
                       </span>
-                      <span className={`shrink-0 text-[12px] ${unread ? 'font-medium text-md-primary' : 'text-md-tertiary'} ${selected && !unread ? 'text-md-on-sel/70' : ''}`}>
+                      <span className={`shrink-0 text-[12px] ${unread ? 'font-medium text-md-primary' : 'text-md-tertiary'}`}>
                         {formatListTime(c.lastMessage?.created_at || c.updatedAt)}
                       </span>
                     </div>
                     <div className="mt-0.5 flex items-center justify-between gap-2">
-                      <span className={`truncate text-[13px] ${unread ? 'font-medium text-md-on-surface' : 'text-md-secondary'} ${selected ? 'text-md-on-sel/85' : ''}`}>
-                        {preview}
+                      <span className={`truncate text-[13px] ${selected ? 'text-md-on-sel/85' : 'text-md-secondary'}`}>
+                        {draft ? (
+                          <>
+                            <span className="mr-1 font-medium text-md-error">[草稿]</span>
+                            {draft}
+                          </>
+                        ) : (
+                          preview
+                        )}
                       </span>
-                      {unread && (
-                        <span className="flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full bg-[#d93025] px-1.5 text-[11px] font-medium text-white">
-                          {c.unreadCount > 99 ? '99+' : c.unreadCount}
-                        </span>
-                      )}
+                      {unread &&
+                        (c.muted ? (
+                          <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-md-tertiary" title={`${c.unreadCount} 条未读（免打扰）`} />
+                        ) : (
+                          <span className="flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full bg-[#d93025] px-1.5 text-[11px] font-medium text-white">
+                            {c.unreadCount > 99 ? '99+' : c.unreadCount}
+                          </span>
+                        ))}
                     </div>
                   </div>
                 </button>
@@ -217,17 +318,91 @@ interface ContactsPaneProps {
   onlineIds: Set<string>;
   myId: string;
   onOpenDirect: (peerId: string) => void;
+  friendIds?: string[];
+  incomingReqMap?: Record<string, string>;
+  pendingFriendCount?: number;
+  onOpenFriendRequests?: () => void;
+  onOpenUserProfile?: (p: UserProfile) => void;
+  onAddFriend?: (peerId: string) => void;
   isDesktop?: boolean;
 }
 
-export const ContactsPane: React.FC<ContactsPaneProps> = ({ profiles, onlineIds, myId, onOpenDirect }) => {
+export const ContactsPane: React.FC<ContactsPaneProps> = ({
+  profiles,
+  onlineIds,
+  myId,
+  onOpenDirect,
+  friendIds = [],
+  incomingReqMap = {},
+  pendingFriendCount = 0,
+  onOpenFriendRequests,
+  onOpenUserProfile,
+  onAddFriend,
+}) => {
   const [query, setQuery] = useState('');
   const others = profiles.filter((p) => p.id !== myId);
+  const qq = query.trim().toLowerCase();
   const filtered = others.filter(
-    (p) => p.username.toLowerCase().includes(query.toLowerCase()) || p.bio.toLowerCase().includes(query.toLowerCase()),
+    (p) =>
+      (p.remark || '').toLowerCase().includes(qq) ||
+      p.username.toLowerCase().includes(qq) ||
+      (p.bio || '').toLowerCase().includes(qq),
   );
-  const onlineList = filtered.filter((p) => onlineIds.has(p.id));
-  const offlineList = filtered.filter((p) => !onlineIds.has(p.id));
+  const friendSet = new Set(friendIds);
+  const friendsList = filtered.filter((p) => friendSet.has(p.id)).sort((a, b) => profileLabel(a).localeCompare(profileLabel(b), 'zh-CN'));
+  const otherList = filtered.filter((p) => !friendSet.has(p.id));
+
+  const renderPerson = (p: UserProfile) => {
+    const online = onlineIds.has(p.id);
+    const isFriend = friendSet.has(p.id);
+    const hasIncoming = !!incomingReqMap[p.id];
+    return (
+      <div key={p.id} className="flex items-center rounded-2xl pr-2 transition hover:bg-md-container">
+        <button onClick={() => onOpenDirect(p.id)} className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 text-left">
+          <span
+            onClick={(e) => {
+              if (!onOpenUserProfile) return;
+              e.stopPropagation();
+              onOpenUserProfile(p);
+            }}
+            title="查看资料与备注"
+          >
+            <Avatar name={p.username} url={p.avatar_url} size={42} online={online} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[15px] font-medium text-md-on-surface">{profileLabel(p)}</div>
+            <div className="mt-0.5 truncate text-[12px] text-md-secondary">
+              {p.remark ? `昵称：${p.username}` : p.bio || (online ? '在线' : '点击发起私聊')}
+            </div>
+          </div>
+        </button>
+        <div className="flex shrink-0 items-center gap-1.5 pl-1">
+          {hasIncoming ? (
+            <button onClick={onOpenFriendRequests} className="h-8 rounded-full bg-md-sel px-3 text-[12px] font-medium text-md-on-sel">
+              同意申请
+            </button>
+          ) : !isFriend && onAddFriend ? (
+            <button
+              onClick={() => onAddFriend(p.id)}
+              className="h-8 rounded-full bg-md-sel px-3 text-[12px] font-medium text-md-on-sel hover:opacity-90"
+            >
+              加好友
+            </button>
+          ) : null}
+          {onOpenUserProfile && (
+            <button
+              onClick={() => onOpenUserProfile(p)}
+              aria-label="资料与设置"
+              title="个人资料 / 备注"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-md-secondary hover:bg-md-container-high"
+            >
+              <Icon name="more_horiz" size={19} />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="flex h-full flex-col bg-md-bg">
@@ -241,7 +416,7 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({ profiles, onlineIds,
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索联系人"
+              placeholder="搜索好友、备注或昵称"
               className="w-full bg-transparent text-[14px] text-md-on-surface placeholder:text-md-tertiary"
             />
             {query && (
@@ -254,28 +429,39 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({ profiles, onlineIds,
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-4">
-        {onlineList.length > 0 && (
-          <div className="mb-1">
-            <div className="px-3 py-1.5 text-[12px] font-medium text-md-secondary">在线 · {onlineList.length}</div>
-            <div className="space-y-0.5">
-              {onlineList.map((p) => (
-                <ContactRow key={p.id} p={p} online onOpen={() => onOpenDirect(p.id)} />
-              ))}
-            </div>
+        {onOpenFriendRequests && (
+          <button
+            onClick={onOpenFriendRequests}
+            className="mb-3 flex w-full items-center gap-3 rounded-2xl bg-md-card px-3.5 py-3 text-left transition hover:bg-md-container"
+          >
+            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-md-sel text-md-primary">
+              <Icon name="person_add" size={20} />
+            </span>
+            <span className="flex-1 text-[15px] font-medium text-md-on-surface">新朋友</span>
+            {pendingFriendCount > 0 ? (
+              <span className="flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#d93025] px-1.5 text-[11px] font-medium text-white">
+                {pendingFriendCount}
+              </span>
+            ) : (
+              <Icon name="chevron_right" size={20} className="text-md-tertiary" />
+            )}
+          </button>
+        )}
+
+        {friendsList.length > 0 && (
+          <div className="mb-2">
+            <div className="px-3 py-1.5 text-[12px] font-medium text-md-secondary">我的好友 · {friendsList.length}</div>
+            {friendsList.map(renderPerson)}
           </div>
         )}
-        {offlineList.length > 0 && (
-          <div className="mt-2 mb-1">
-            <div className="px-3 py-1.5 text-[12px] font-medium text-md-secondary">离线</div>
-            <div className="space-y-0.5">
-              {offlineList.map((p) => (
-                <ContactRow key={p.id} p={p} online={false} onOpen={() => onOpenDirect(p.id)} />
-              ))}
-            </div>
+        {otherList.length > 0 && (
+          <div className="mt-2">
+            <div className="px-3 py-1.5 text-[12px] font-medium text-md-secondary">其他用户 · {otherList.length}</div>
+            {otherList.map(renderPerson)}
           </div>
         )}
         {filtered.length === 0 && (
-          <div className="flex flex-col items-center px-8 pt-20 text-center">
+          <div className="flex flex-col items-center px-8 pt-16 text-center">
             <Icon name="group" size={34} className="text-md-tertiary" />
             <p className="mt-3 text-[13px] leading-relaxed text-md-secondary">
               {query ? '没有找到匹配的联系人' : '暂无其他用户。好友注册同一服务器后会出现在这里。'}
@@ -287,31 +473,25 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({ profiles, onlineIds,
   );
 };
 
-const ContactRow: React.FC<{ p: UserProfile; online: boolean; onOpen: () => void }> = ({ p, online, onOpen }) => (
-  <button
-    onClick={onOpen}
-    className="group flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left transition-colors hover:bg-md-container"
-  >
-    <Avatar name={p.username} size={42} online={online} />
-    <div className="min-w-0 flex-1">
-      <div className="truncate text-[15px] font-medium text-md-on-surface">{p.username}</div>
-      <div className="mt-0.5 truncate text-[12px] text-md-secondary">{p.bio || (online ? '在线' : '点击发起私聊')}</div>
-    </div>
-    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-md-sel text-md-on-sel">
-      <Icon name="chat_bubble" size={18} filled />
-    </span>
-  </button>
-);
+export interface SharedChatActionProps {
+  onSend: (content: string, replyToId?: string | null) => Promise<void>;
+  onSendFile?: (file: File, kind: 'image' | 'file', replyToId?: string | null) => Promise<void>;
+  onRecall: (messageId: string) => Promise<void>;
+  onToggleReaction: (messageId: string, emoji: string) => Promise<void>;
+  onCopyText: (text: string) => void;
+  onOpenImage: (url: string, name?: string) => void;
+  onDraftChange: (convId: string, text: string) => void;
+  onToast: (msg: string) => void;
+  onOpenGroupDetail?: () => void;
+  onOpenUserProfile?: (user: { id: string; username?: string; avatar_url?: string | null }) => void;
+}
 
-const EMOJIS = ['😀', '😊', '😂', '🥹', '😍', '🤔', '😎', '🙌', '👍', '👏', '🙏', '💪', '🎉', '❤️', '🔥', '✨', '☕', '🌙', '🍀', '🚀', '🤝', '💡', '📌', '✅'];
-
-interface ChatRoomPaneProps {
+interface ChatRoomPaneProps extends SharedChatActionProps {
   conversation: ConversationItem | undefined;
   messages: MessageItem[];
   myId: string;
   online: boolean;
   onBack: () => void;
-  onSend: (content: string) => Promise<void>;
   isDesktop?: boolean;
   onSelectLobby?: () => void;
   onOpenContacts?: () => void;
@@ -327,14 +507,34 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
   isDesktop,
   onSelectLobby,
   onOpenContacts,
+  onSendFile,
+  onRecall,
+  onToggleReaction,
+  onCopyText,
+  onOpenImage,
+  onDraftChange,
+  onToast,
+  onOpenGroupDetail,
+  onOpenUserProfile,
 }) => {
-  const [draft, setDraft] = useState('');
+  const [draftMap, setDraftMap] = useState<Record<string, string>>({});
+  const draftKey = conversation?.id || '';
+  const draft = draftKey ? (draftKey in draftMap ? draftMap[draftKey] : (localStorage.getItem(`chat_draft_v1:${draftKey}`) || '')) : '';
   const [sending, setSending] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [replyTarget, setReplyTarget] = useState<MessageItem | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; msg: MessageItem } | null>(null);
+  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const pressTimerRef = useRef<number | undefined>(undefined);
+  const startPtRef = useRef({ x: 0, y: 0 });
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -342,11 +542,15 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
   }, [messages.length, conversation?.id]);
 
   useEffect(() => {
-    setDraft('');
     setEmojiOpen(false);
     setSearchOpen(false);
     setSearchQuery('');
+    setReplyTarget(null);
+    setAnnouncementDismissed(false);
+    if (inputRef.current) inputRef.current.style.height = 'auto';
   }, [conversation?.id]);
+
+  useEffect(() => () => window.clearTimeout(pressTimerRef.current), []);
 
   if (!conversation) {
     return (
@@ -387,22 +591,46 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
   const doSend = async () => {
     const text = draft.trim();
     if (!text || sending) return;
-    setDraft('');
+    setDraftMap((m) => ({ ...m, [draftKey]: '' }));
+    onDraftChange(conversation.id, '');
     setSending(true);
     setEmojiOpen(false);
+    const repId = replyTarget?.id || null;
+    setReplyTarget(null);
     if (inputRef.current) inputRef.current.style.height = 'auto';
     try {
-      await onSend(text);
+      await onSend(text, repId);
     } catch {
-      setDraft(text);
+      setDraftMap((m) => ({ ...m, [draftKey]: text }));
+      onDraftChange(conversation.id, text);
     } finally {
       setSending(false);
       inputRef.current?.focus();
     }
   };
 
+  const handleFilePicked = async (e: React.ChangeEvent<HTMLInputElement>, kind: 'image' | 'file') => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onSendFile || uploading) return;
+    if (file.size > 50 * 1024 * 1024) {
+      onToast('文件大小不能超过 50MB');
+      return;
+    }
+    setUploading(true);
+    try {
+      await onSendFile(file, kind, replyTarget?.id || null);
+      setReplyTarget(null);
+    } catch {
+      // toast 已由 App 提示
+    } finally {
+      setUploading(false);
+      inputRef.current?.focus();
+    }
+  };
+
   const visibleMessages = searchQuery.trim()
-    ? messages.filter((m) => m.content.toLowerCase().includes(searchQuery.trim().toLowerCase()))
+    ? messages.filter((m) => !m.recalled && m.content.toLowerCase().includes(searchQuery.trim().toLowerCase()))
     : messages;
 
   return (
@@ -418,12 +646,22 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
               <Icon name="arrow_back" size={24} />
             </button>
           )}
-          <Avatar
-            name={conversation.name}
-            size={40}
-            group={conversation.type === 'group'}
-            online={conversation.type === 'direct' ? online : undefined}
-          />
+          <button
+            onClick={() => {
+              if (conversation.type === 'group') onOpenGroupDetail?.();
+              else if (conversation.peerId && onOpenUserProfile) onOpenUserProfile({ id: conversation.peerId, username: conversation.peerUsername, avatar_url: conversation.avatarUrl });
+            }}
+            title="查看聊天详情"
+            className="flex shrink-0 rounded-full"
+          >
+            <Avatar
+              name={conversation.name}
+              url={conversation.avatarUrl}
+              size={40}
+              group={conversation.type === 'group'}
+              online={conversation.type === 'direct' ? online : undefined}
+            />
+          </button>
           <div className="min-w-0 flex-1">
             <div className="truncate text-[16px] font-medium text-md-on-surface">{conversation.name}</div>
             <div className="flex items-center gap-1.5 text-[12px] text-md-secondary">
@@ -452,6 +690,17 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
           >
             <Icon name="search" size={21} />
           </button>
+          <button
+            onClick={() => {
+              if (conversation.type === 'group') onOpenGroupDetail?.();
+              else if (conversation.peerId && onOpenUserProfile) onOpenUserProfile({ id: conversation.peerId, username: conversation.peerUsername, avatar_url: conversation.avatarUrl });
+            }}
+            title={conversation.type === 'group' ? '群聊资料' : '好友资料'}
+            aria-label={conversation.type === 'group' ? '群聊资料' : '好友资料'}
+            className="flex h-10 w-10 items-center justify-center rounded-full text-md-secondary hover:bg-md-container"
+          >
+            <Icon name={conversation.type === 'group' ? 'group' : 'more_horiz'} size={21} />
+          </button>
         </div>
         {searchOpen && (
           <div className="px-4 pb-3">
@@ -471,6 +720,18 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
             </div>
           </div>
         )}
+        {conversation.type === 'group' && conversation.announcement && !announcementDismissed && (
+          <div className="mx-3 mb-2.5 flex items-start gap-2 rounded-2xl bg-md-container px-3.5 py-2.5 text-[12px] text-md-secondary">
+            <Icon name="campaign" size={16} className="mt-0.5 shrink-0 text-md-primary" />
+            <div className="min-w-0 flex-1">
+              <span className="font-medium text-md-on-surface">群公告：</span>
+              {conversation.announcement}
+            </div>
+            <button onClick={() => setAnnouncementDismissed(true)} aria-label="收起群公告" className="text-md-tertiary">
+              <Icon name="close" size={15} />
+            </button>
+          </div>
+        )}
       </div>
 
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto bg-md-surface">
@@ -481,6 +742,13 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
             </div>
           ) : (
             visibleMessages.map((m, idx) => {
+              if (m.recalled) {
+                return (
+                  <div key={m.id} id={`msg-${m.id}`} className="my-2 text-center text-[12px] text-md-tertiary">
+                    {m.sender_id === myId ? '你' : m.sender_name || '对方'} 撤回了一条消息
+                  </div>
+                );
+              }
               const mine = m.sender_id === myId;
               const prev = idx > 0 ? visibleMessages[idx - 1] : undefined;
               const next = idx < visibleMessages.length - 1 ? visibleMessages[idx + 1] : undefined;
@@ -497,25 +765,67 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
                       </span>
                     </div>
                   )}
-                  <div className={`flex items-start gap-2.5 ${mine ? 'flex-row-reverse' : 'flex-row'} ${groupLast ? 'mb-3.5' : 'mb-1'}`}>
+                  <div id={`msg-${m.id}`} className={`flex items-start gap-2.5 rounded-2xl transition-all ${mine ? 'flex-row-reverse' : 'flex-row'} ${groupLast ? 'mb-3.5' : 'mb-1.5'}`}>
                     {!mine && (
                       <div className="w-[34px] shrink-0">
-                        {groupFirst && <Avatar name={m.sender_name || 'U'} size={34} />}
+                        {groupFirst && (
+                          <button
+                            onClick={() => onOpenUserProfile?.({ id: m.sender_id, username: m.sender_username || m.sender_name, avatar_url: m.sender_avatar_url })}
+                            title="查看对方资料"
+                            className="block rounded-full"
+                          >
+                            <Avatar name={m.sender_name || 'U'} url={m.sender_avatar_url} size={34} />
+                          </button>
+                        )}
                       </div>
                     )}
-                    <div className={`flex max-w-[78%] flex-col sm:max-w-[66%] ${mine ? 'items-end' : 'items-start'}`}>
+                    <div className={`flex max-w-[78%] flex-col sm:max-w-[68%] ${mine ? 'items-end' : 'items-start'}`}>
                       {!mine && conversation.type === 'group' && groupFirst && (
-                        <div className="mb-1 ml-1 text-[12px] font-medium text-md-secondary">{m.sender_name || ''}</div>
+                        <button
+                          onClick={() => onOpenUserProfile?.({ id: m.sender_id, username: m.sender_username || m.sender_name, avatar_url: m.sender_avatar_url })}
+                          className="mb-1 ml-1 text-[12px] font-medium text-md-secondary hover:text-md-primary"
+                        >
+                          {m.sender_name || ''}
+                        </button>
                       )}
-                      <div
-                        className={`rounded-2xl px-4 py-2.5 text-[15px] leading-[1.5] break-words whitespace-pre-wrap ${
-                          mine
-                            ? 'rounded-tr-[6px] bg-md-bubble-mine text-md-bubble-mine-text'
-                            : 'rounded-tl-[6px] bg-md-bubble-other text-md-on-surface'
-                        }`}
-                      >
-                        {m.content}
+                      <div className={`group flex items-center gap-1 ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
+                        <div
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setMenu({ x: e.clientX, y: e.clientY, msg: m });
+                          }}
+                          onPointerDown={(e) => {
+                            startPtRef.current = { x: e.clientX, y: e.clientY };
+                            window.clearTimeout(pressTimerRef.current);
+                            pressTimerRef.current = window.setTimeout(() => {
+                              setMenu({ x: startPtRef.current.x, y: startPtRef.current.y, msg: m });
+                            }, 500);
+                          }}
+                          onPointerMove={(e) => {
+                            if (Math.abs(e.clientX - startPtRef.current.x) > 10 || Math.abs(e.clientY - startPtRef.current.y) > 10) {
+                              window.clearTimeout(pressTimerRef.current);
+                            }
+                          }}
+                          onPointerUp={() => window.clearTimeout(pressTimerRef.current)}
+                          onPointerCancel={() => window.clearTimeout(pressTimerRef.current)}
+                          className="cursor-default select-text"
+                        >
+                          <MessageBody msg={m} mine={mine} onOpenImage={onOpenImage} onJumpTo={jumpToMsg} />
+                        </div>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            setMenu({ x: mine ? rect.left - 230 : rect.right + 6, y: rect.bottom + 4, msg: m });
+                          }}
+                          aria-label="消息操作"
+                          title="回复 / 表情回应 / 撤回"
+                          className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-full text-md-tertiary transition hover:bg-md-container sm:flex sm:opacity-0 sm:group-hover:opacity-100"
+                        >
+                          <Icon name="more_horiz" size={17} />
+                        </button>
                       </div>
+                      <ReactionPills msg={m} myId={myId} onToggle={(msg, em) => onToggleReaction(msg.id, em)} />
                       {groupLast && (
                         <div className="mt-1 px-1 text-[10px] text-md-tertiary">
                           {new Date(m.created_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}
@@ -530,20 +840,37 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
         </div>
       </div>
 
-      <div className="shrink-0 bg-md-surface px-3 pt-1 pb-3 sm:px-6 sm:pb-4 pb-safe">
-        <div className="relative mx-auto max-w-[840px]">
+      <div className="relative shrink-0 bg-md-surface px-3 pt-1 pb-3 sm:px-6 sm:pb-4 pb-safe">
+        <div className="mx-auto max-w-[840px]">
+          {replyTarget && (
+            <div className="mb-2 flex items-center gap-2 rounded-2xl bg-md-container px-3.5 py-2 text-[12px] text-md-secondary">
+              <Icon name="reply" size={16} className="shrink-0 text-md-primary" />
+              <div className="min-w-0 flex-1 truncate">
+                回复 <span className="font-medium text-md-on-surface">{replyTarget.sender_name || '对方'}</span>：
+                {formatMessagePreview({ content: replyTarget.content, msg_type: replyTarget.msg_type }).slice(0, 40)}
+              </div>
+              <button onClick={() => setReplyTarget(null)} aria-label="取消回复" className="text-md-tertiary hover:text-md-on-surface">
+                <Icon name="close" size={16} />
+              </button>
+            </div>
+          )}
+          {uploading && <div className="mb-2 px-2 text-[12px] text-md-primary">正在上传并发送文件…</div>}
+          <input ref={imageInputRef} type="file" accept="image/*" className="hidden" onChange={(e) => handleFilePicked(e, 'image')} />
+          <input ref={fileInputRef} type="file" className="hidden" onChange={(e) => handleFilePicked(e, 'file')} />
+
           {emojiOpen && (
             <>
               <div className="fixed inset-0 z-20" onClick={() => setEmojiOpen(false)} />
-              <div className="animate-fadeIn absolute bottom-16 left-2 z-30 grid w-[272px] grid-cols-6 gap-1 rounded-3xl border border-md-outline-variant bg-md-card p-3 shadow-xl">
-                {EMOJIS.map((em) => (
+              <div className="animate-fadeIn absolute bottom-16 left-0 z-30 grid max-h-[240px] w-[318px] grid-cols-8 gap-0.5 overflow-y-auto rounded-3xl border border-md-outline-variant bg-md-card p-3 shadow-xl">
+                {EMOJI_LIST.map((em) => (
                   <button
                     key={em}
                     onClick={() => {
-                      setDraft((d) => d + em);
+                      setDraftMap((m) => ({ ...m, [draftKey]: draft + em }));
+                      onDraftChange(conversation.id, draft + em);
                       inputRef.current?.focus();
                     }}
-                    className="flex h-9 w-9 items-center justify-center rounded-full text-[20px] transition hover:bg-md-container"
+                    className="flex h-8 w-8 items-center justify-center rounded-full text-[19px] transition hover:bg-md-container"
                   >
                     {em}
                   </button>
@@ -551,7 +878,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
               </div>
             </>
           )}
-          <div className="flex items-end gap-1 rounded-[28px] border border-md-outline-variant bg-md-container px-3 py-2 transition-all focus-within:bg-md-surface focus-within:ring-2 focus-within:ring-md-primary/30">
+          <div className="flex items-end gap-0.5 rounded-[28px] border border-md-outline-variant bg-md-container px-2.5 py-2 transition-all focus-within:bg-md-surface focus-within:ring-2 focus-within:ring-md-primary/30">
             <button
               type="button"
               onClick={() => setEmojiOpen((v) => !v)}
@@ -561,16 +888,50 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
                 emojiOpen ? 'bg-md-sel text-md-on-sel' : 'text-md-secondary hover:bg-md-container-high'
               }`}
             >
-              <Icon name="mood" size={23} />
+              <Icon name="mood" size={22} />
+            </button>
+            <button
+              type="button"
+              onClick={() => imageInputRef.current?.click()}
+              disabled={!onSendFile || uploading}
+              title="发送图片"
+              aria-label="发送图片"
+              className="flex h-10 w-9 shrink-0 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container-high disabled:opacity-40"
+            >
+              <Icon name="image" size={21} />
+            </button>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={!onSendFile || uploading}
+              title="发送文件"
+              aria-label="发送文件"
+              className="flex h-10 w-9 shrink-0 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container-high disabled:opacity-40"
+            >
+              <Icon name="attach_file" size={21} />
             </button>
             <textarea
               ref={inputRef}
               rows={1}
               value={draft}
               onChange={(e) => {
-                setDraft(e.target.value);
+                setDraftMap((m) => ({ ...m, [draftKey]: e.target.value }));
+                onDraftChange(conversation.id, e.target.value);
                 e.target.style.height = 'auto';
                 e.target.style.height = `${Math.min(e.target.scrollHeight, 132)}px`;
+              }}
+              onPaste={(e) => {
+                const items = e.clipboardData?.items || [];
+                for (const item of items) {
+                  if (item.type.startsWith('image/')) {
+                    const f = item.getAsFile();
+                    if (f && onSendFile) {
+                      e.preventDefault();
+                      onSendFile(f, 'image').catch(() => undefined);
+                    }
+                    return;
+                  }
+                }
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -600,6 +961,21 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
           {isDesktop && <div className="mt-2 text-center text-[11px] text-md-tertiary">Enter 发送 · Shift + Enter 换行</div>}
         </div>
       </div>
+
+      <MessageMenu
+        x={menu?.x || 0}
+        y={menu?.y || 0}
+        msg={menu?.msg || null}
+        myId={myId}
+        onClose={() => setMenu(null)}
+        onReply={(m) => {
+          setReplyTarget(m);
+          inputRef.current?.focus();
+        }}
+        onCopy={(m) => onCopyText(m.content)}
+        onRecall={(m) => onRecall(m.id)}
+        onReact={(m, em) => onToggleReaction(m.id, em)}
+      />
     </div>
   );
 };
@@ -615,6 +991,8 @@ interface ProfilePaneProps {
   onSignOut: () => void;
   onOpenConfig: () => void;
   onReplayOnboarding: () => void;
+  onChangePassword?: () => void;
+  onToast?: (msg: string) => void;
   isDesktop?: boolean;
   embedded?: boolean;
 }
@@ -630,12 +1008,16 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
   onSignOut,
   onOpenConfig,
   onReplayOnboarding,
+  onChangePassword,
+  onToast,
   embedded,
 }) => {
   const [editing, setEditing] = useState(false);
   const [username, setUsername] = useState(profile.username);
   const [bio, setBio] = useState(profile.bio);
   const [saving, setSaving] = useState(false);
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setUsername(profile.username);
@@ -654,6 +1036,23 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
     }
   };
 
+  const handleAvatarFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAvatarUploading(true);
+    try {
+      const url = await backend.uploadAvatar(file);
+      const updated = await backend.updateMyProfile({ avatar_url: url });
+      onProfileUpdated(updated);
+      onToast?.('头像已更新');
+    } catch (err: any) {
+      onToast?.(err?.message || '头像上传失败');
+    } finally {
+      setAvatarUploading(false);
+    }
+  };
+
   return (
     <div className={embedded ? '' : 'h-full overflow-y-auto bg-md-bg pt-safe'}>
       <div className={embedded ? 'mx-auto w-full max-w-3xl px-6 pt-2 pb-10' : 'mx-auto w-full max-w-2xl px-4 pt-5 pb-10 sm:px-6'}>
@@ -662,10 +1061,22 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
         <div className="rounded-3xl border border-md-outline-variant bg-md-card p-5 sm:p-6">
           {!editing ? (
             <div className="flex flex-wrap items-center gap-4">
-              <Avatar name={profile.username} size={68} />
+              <input ref={avatarInputRef} type="file" accept="image/*" className="hidden" onChange={handleAvatarFile} />
+              <button
+                onClick={() => avatarInputRef.current?.click()}
+                title="点击更换头像"
+                className="relative rounded-full transition hover:opacity-85"
+              >
+                <Avatar name={profile.username} url={profile.avatar_url} size={68} />
+                <span className="absolute right-0 bottom-0 flex h-6 w-6 items-center justify-center rounded-full bg-md-primary-bg text-md-on-primary ring-2 ring-md-card">
+                  <Icon name="edit" size={13} />
+                </span>
+              </button>
               <div className="min-w-0 flex-1">
                 <div className="text-[22px] font-medium text-md-on-surface">{profile.username}</div>
-                <div className="mt-0.5 break-all text-[13px] text-md-secondary">{email || (isDemo ? '演示账号' : '')}</div>
+                <div className="mt-0.5 break-all text-[13px] text-md-secondary">
+                  {avatarUploading ? '正在上传头像…' : email || (isDemo ? '演示账号' : '')}
+                </div>
                 {profile.bio && <div className="mt-1.5 text-[14px] text-md-secondary">{profile.bio}</div>}
               </div>
               <button
@@ -688,7 +1099,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
                 />
               </div>
               <div>
-                <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">签名</label>
+                <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">个性签名</label>
                 <input
                   value={bio}
                   onChange={(e) => setBio(e.target.value)}
@@ -713,6 +1124,15 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
         </div>
 
         <div className="mt-4 divide-y divide-md-outline-variant overflow-hidden rounded-3xl border border-md-outline-variant bg-md-card">
+          {onChangePassword && (
+            <button onClick={onChangePassword} className="flex w-full items-center justify-between px-5 py-4 text-left transition hover:bg-md-container/60">
+              <span className="flex items-center gap-2.5 text-[15px] font-medium text-md-on-surface">
+                <Icon name="lock" size={19} className="text-md-secondary" />
+                修改密码
+              </span>
+              <Icon name="chevron_right" size={20} className="text-md-tertiary" />
+            </button>
+          )}
           <div className="px-5 py-4">
             <div className="flex items-center justify-between">
               <span className="text-[15px] font-medium text-md-on-surface">外观</span>
@@ -744,38 +1164,44 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
             onClick={onReplayOnboarding}
             className="flex w-full items-center justify-between px-5 py-4 text-left transition hover:bg-md-container/60"
           >
-            <span className="text-[15px] font-medium text-md-on-surface">权限设置引导</span>
+            <span className="text-[15px] font-medium text-md-on-surface">通知与保活权限引导</span>
             <Icon name="chevron_right" size={20} className="text-md-tertiary" />
           </button>
         </div>
 
-        <div className="px-2 pt-5 pb-2 text-[13px] font-medium text-md-secondary">通知与后台</div>
+        <div className="px-2 pt-5 pb-2 text-[13px] font-medium text-md-secondary">消息通知与后台保活</div>
         <PermissionCenter />
 
-        <div className="mt-4 divide-y divide-md-outline-variant overflow-hidden rounded-3xl border border-md-outline-variant bg-md-card">
-          <button onClick={onOpenConfig} className="flex w-full items-center justify-between px-5 py-4 text-left transition hover:bg-md-container/60">
-            <span className="text-[15px] font-medium text-md-on-surface">服务器设置</span>
-            <Icon name="chevron_right" size={20} className="text-md-tertiary" />
-          </button>
-          <a
-            href="https://stone2010.github.io/chat/Chat.apk"
-            target="_blank"
-            rel="noreferrer"
-            className="flex w-full items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
-          >
-            <span className="text-[15px] font-medium text-md-on-surface">下载 Android 客户端</span>
-            <Icon name="download" size={19} className="text-md-secondary" />
-          </a>
-          <a
-            href="https://github.com/stone2010/chat"
-            target="_blank"
-            rel="noreferrer"
-            className="flex w-full items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
-          >
-            <span className="text-[15px] font-medium text-md-on-surface">关于</span>
-            <span className="text-[13px] text-md-secondary">v1.2.0</span>
-          </a>
-        </div>
+        <details className="group mt-4 overflow-hidden rounded-3xl border border-md-outline-variant bg-md-card">
+          <summary className="flex cursor-pointer list-none items-center justify-between px-5 py-4 text-[14px] font-medium text-md-secondary hover:bg-md-container/50">
+            <span>高级与关于</span>
+            <Icon name="keyboard_arrow_down" size={19} className="transition-transform group-open:rotate-180" />
+          </summary>
+          <div className="divide-y divide-md-outline-variant border-t border-md-outline-variant">
+            <button onClick={onOpenConfig} className="flex w-full items-center justify-between px-5 py-4 text-left transition hover:bg-md-container/60">
+              <span className="text-[15px] font-medium text-md-on-surface">服务器设置</span>
+              <Icon name="chevron_right" size={20} className="text-md-tertiary" />
+            </button>
+            <a
+              href="https://stone2010.github.io/chat/Chat.apk"
+              target="_blank"
+              rel="noreferrer"
+              className="flex w-full items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
+            >
+              <span className="text-[15px] font-medium text-md-on-surface">下载 Android 客户端</span>
+              <Icon name="download" size={19} className="text-md-secondary" />
+            </a>
+            <a
+              href="https://github.com/stone2010/chat"
+              target="_blank"
+              rel="noreferrer"
+              className="flex w-full items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
+            >
+              <span className="text-[15px] font-medium text-md-on-surface">关于</span>
+              <span className="text-[13px] text-md-secondary">v1.3.0</span>
+            </a>
+          </div>
+        </details>
 
         {!isDemo && (
           <button
@@ -834,60 +1260,6 @@ export function TabBar({
           );
         })}
       </div>
-    </div>
-  );
-}
-
-export function NavRail({
-  tab,
-  onChange,
-  unreadTotal,
-  themeMode,
-  onToggleTheme,
-}: {
-  tab: TabKey;
-  onChange: (t: TabKey) => void;
-  unreadTotal: number;
-  themeMode: ThemeMode;
-  onToggleTheme: () => void;
-}) {
-  return (
-    <div className="flex w-[80px] shrink-0 flex-col items-center bg-md-rail py-4">
-      <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-md-primary-bg text-md-on-primary shadow-sm">
-        <Icon name="chat_bubble" filled size={24} />
-      </div>
-
-      <div className="mt-7 flex w-full flex-col items-center space-y-4">
-        {NAV_ITEMS.map((item) => {
-          const active = tab === item.key;
-          return (
-            <button key={item.key} onClick={() => onChange(item.key)} className="group flex w-full flex-col items-center gap-1.5">
-              <span
-                className={`relative flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
-                  active ? 'bg-md-sel text-md-on-sel' : 'text-md-secondary group-hover:bg-md-container-high group-hover:text-md-on-surface'
-                }`}
-              >
-                <Icon name={item.icon} filled={active} size={24} />
-                {item.key === 'chats' && unreadTotal > 0 && (
-                  <span className="absolute -top-1 right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#d93025] px-1 text-[10px] font-medium text-white ring-2 ring-[var(--md-rail)]">
-                    {unreadTotal > 99 ? '99+' : unreadTotal}
-                  </span>
-                )}
-              </span>
-              <span className={`text-[12px] ${active ? 'font-medium text-md-on-surface' : 'text-md-secondary'}`}>{item.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      <button
-        onClick={onToggleTheme}
-        title={themeMode === 'dark' ? '切换浅色模式' : '切换深色模式'}
-        aria-label="切换深浅色"
-        className="mt-auto flex h-11 w-11 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container"
-      >
-        <Icon name={themeMode === 'dark' ? 'light_mode' : 'dark_mode'} size={22} />
-      </button>
     </div>
   );
 }

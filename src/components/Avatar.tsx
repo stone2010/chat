@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Icon } from './Icon';
 
 interface AvatarProps {
@@ -7,6 +7,7 @@ interface AvatarProps {
   size?: number;
   online?: boolean;
   group?: boolean;
+  url?: string | null;
   className?: string;
 }
 
@@ -32,22 +33,38 @@ function pairFromName(name: string): { bg: string; fg: string } {
   return GOOGLE_PAIRS[Math.abs(h) % GOOGLE_PAIRS.length];
 }
 
-export const Avatar: React.FC<AvatarProps> = ({ name, size = 48, online, group, className = '' }) => {
+export const Avatar: React.FC<AvatarProps> = ({ name, size = 48, online, group, url, className = '' }) => {
   const pair = pairFromName(name || 'C');
   const initial = (name || 'U').trim().slice(0, 1).toUpperCase();
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [url]);
+
   return (
     <div className={`relative shrink-0 select-none ${className}`} style={{ width: size, height: size }}>
-      <div
-        className={`flex items-center justify-center rounded-full font-medium ${group ? 'bg-md-sel text-md-on-sel' : ''}`}
-        style={{
-          width: size,
-          height: size,
-          fontSize: Math.round(size * 0.4),
-          ...(group ? {} : { backgroundColor: pair.bg, color: pair.fg }),
-        }}
-      >
-        {group ? <Icon name="group" size={Math.round(size * 0.52)} /> : initial}
-      </div>
+      {url && !imgFailed ? (
+        <img
+          src={url}
+          alt={name}
+          onError={() => setImgFailed(true)}
+          className="rounded-full object-cover"
+          style={{ width: size, height: size }}
+        />
+      ) : (
+        <div
+          className={`flex items-center justify-center rounded-full font-medium ${group ? 'bg-md-sel text-md-on-sel' : ''}`}
+          style={{
+            width: size,
+            height: size,
+            fontSize: Math.round(size * 0.4),
+            ...(group ? {} : { backgroundColor: pair.bg, color: pair.fg }),
+          }}
+        >
+          {group ? <Icon name="group" size={Math.round(size * 0.52)} /> : initial}
+        </div>
+      )}
       {online && (
         <span
           className="absolute rounded-full bg-[#1e8e3e]"

@@ -42,6 +42,26 @@ import devices from '@material-symbols/svg-400/rounded/devices.svg?raw';
 import android from '@material-symbols/svg-400/rounded/android.svg?raw';
 import mood from '@material-symbols/svg-400/rounded/mood.svg?raw';
 import mark_chat_unread from '@material-symbols/svg-400/rounded/mark_chat_unread.svg?raw';
+import pin from '@material-symbols/svg-400/rounded/pin.svg?raw';
+import pin_fill from '@material-symbols/svg-400/rounded/pin-fill.svg?raw';
+import notifications_off from '@material-symbols/svg-400/rounded/notifications_off.svg?raw';
+import notifications from '@material-symbols/svg-400/rounded/notifications.svg?raw';
+import mark_as_unread from '@material-symbols/svg-400/rounded/mark_as_unread.svg?raw';
+import done_all from '@material-symbols/svg-400/rounded/done_all.svg?raw';
+import person_add from '@material-symbols/svg-400/rounded/person_add.svg?raw';
+import group_add from '@material-symbols/svg-400/rounded/group_add.svg?raw';
+import person_remove from '@material-symbols/svg-400/rounded/person_remove.svg?raw';
+import reply from '@material-symbols/svg-400/rounded/reply.svg?raw';
+import undo from '@material-symbols/svg-400/rounded/undo.svg?raw';
+import delete_icon from '@material-symbols/svg-400/rounded/delete.svg?raw';
+import image from '@material-symbols/svg-400/rounded/image.svg?raw';
+import attach_file from '@material-symbols/svg-400/rounded/attach_file.svg?raw';
+import campaign from '@material-symbols/svg-400/rounded/campaign.svg?raw';
+import more_horiz from '@material-symbols/svg-400/rounded/more_horiz.svg?raw';
+import description from '@material-symbols/svg-400/rounded/description.svg?raw';
+import lock from '@material-symbols/svg-400/rounded/lock.svg?raw';
+import tag from '@material-symbols/svg-400/rounded/tag.svg?raw';
+import refresh from '@material-symbols/svg-400/rounded/refresh.svg?raw';
 
 const RAW_MAP = {
   chat_bubble,
@@ -79,6 +99,25 @@ const RAW_MAP = {
   android,
   mood,
   mark_chat_unread,
+  pin,
+  notifications_off,
+  notifications,
+  mark_as_unread,
+  done_all,
+  person_add,
+  group_add,
+  person_remove,
+  reply,
+  undo,
+  delete: delete_icon,
+  image,
+  attach_file,
+  campaign,
+  more_horiz,
+  description,
+  lock,
+  tag,
+  refresh,
 } as const;
 
 const FILL_MAP: Partial<Record<IconName, string>> = {
@@ -90,6 +129,7 @@ const FILL_MAP: Partial<Record<IconName, string>> = {
   settings: settings_fill,
   send: send_fill,
   notifications_active: notifications_active_fill,
+  pin: pin_fill,
 };
 
 export type IconName = keyof typeof RAW_MAP;

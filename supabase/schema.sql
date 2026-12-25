@@ -228,3 +228,292 @@ begin
   alter publication supabase_realtime add table public.chat_profiles;
 exception when duplicate_object then null;
 end $$;
+-- =====================================================================
+-- Chat v1.3.0 · QQ 核心聊天功能扩展（幂等增量脚本，可与 schema.sql 一起使用）
+-- 全部对象均使用 chat_ 前缀，不影响同一数据库中的其他项目。
+-- =====================================================================
+
+-- 1. 个人自定义头像
+alter table public.chat_profiles add column if not exists avatar_url text;
+
+-- 2. 好友备注（仅本人可见/可编辑）
+create table if not exists public.chat_contact_remarks (
+  owner_id uuid not null references auth.users(id) on delete cascade,
+  peer_id uuid not null references auth.users(id) on delete cascade,
+  remark text not null,
+  updated_at timestamptz not null default now(),
+  primary key (owner_id, peer_id)
+);
+alter table public.chat_contact_remarks enable row level security;
+drop policy if exists "chat_remarks_select_own" on public.chat_contact_remarks;
+create policy "chat_remarks_select_own" on public.chat_contact_remarks for select using (owner_id = auth.uid());
+drop policy if exists "chat_remarks_insert_own" on public.chat_contact_remarks;
+create policy "chat_remarks_insert_own" on public.chat_contact_remarks for insert with check (owner_id = auth.uid());
+drop policy if exists "chat_remarks_update_own" on public.chat_contact_remarks;
+create policy "chat_remarks_update_own" on public.chat_contact_remarks for update using (owner_id = auth.uid()) with check (owner_id = auth.uid());
+drop policy if exists "chat_remarks_delete_own" on public.chat_contact_remarks;
+create policy "chat_remarks_delete_own" on public.chat_contact_remarks for delete using (owner_id = auth.uid());
+
+-- 3. 好友申请（status = 'accepted' 的记录同时代表双向好友关系）
+create table if not exists public.chat_friend_requests (
+  id uuid primary key default gen_random_uuid(),
+  requester_id uuid not null references auth.users(id) on delete cascade,
+  addressee_id uuid not null references auth.users(id) on delete cascade,
+  verify_msg text not null default '',
+  status text not null default 'pending' check (status in ('pending', 'accepted', 'rejected')),
+  created_at timestamptz not null default now(),
+  handled_at timestamptz
+);
+create unique index if not exists chat_idx_friend_pending_pair
+  on public.chat_friend_requests (least(requester_id::text, addressee_id::text), greatest(requester_id::text, addressee_id::text))
+  where status = 'pending';
+create index if not exists chat_idx_friend_req_addressee on public.chat_friend_requests (addressee_id, status);
+
+alter table public.chat_friend_requests enable row level security;
+drop policy if exists "chat_friend_req_select" on public.chat_friend_requests;
+create policy "chat_friend_req_select" on public.chat_friend_requests for select
+  using (requester_id = auth.uid() or addressee_id = auth.uid());
+drop policy if exists "chat_friend_req_insert" on public.chat_friend_requests;
+create policy "chat_friend_req_insert" on public.chat_friend_requests for insert
+  with check (requester_id = auth.uid() and addressee_id <> auth.uid());
+drop policy if exists "chat_friend_req_update" on public.chat_friend_requests;
+create policy "chat_friend_req_update" on public.chat_friend_requests for update
+  using (addressee_id = auth.uid()) with check (addressee_id = auth.uid());
+drop policy if exists "chat_friend_req_delete" on public.chat_friend_requests;
+create policy "chat_friend_req_delete" on public.chat_friend_requests for delete
+  using (requester_id = auth.uid() or addressee_id = auth.uid());
+
+create or replace function public.chat_respond_friend_request(req_id uuid, accept boolean)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is null then raise exception 'Not authenticated'; end if;
+  update public.chat_friend_requests
+     set status = case when accept then 'accepted' else 'rejected' end,
+         handled_at = now()
+   where id = req_id and addressee_id = auth.uid() and status = 'pending';
+  if not found then
+    raise exception '申请不存在或已处理';
+  end if;
+end;
+$$;
+
+-- 4. 消息表情回应（每人每条消息一个回应，重复点切换或取消）
+create table if not exists public.chat_message_reactions (
+  message_id uuid not null references public.chat_messages(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  emoji text not null,
+  created_at timestamptz not null default now(),
+  primary key (message_id, user_id)
+);
+alter table public.chat_message_reactions enable row level security;
+drop policy if exists "chat_reactions_select" on public.chat_message_reactions;
+create policy "chat_reactions_select" on public.chat_message_reactions for select
+  using (exists (select 1 from public.chat_messages m where m.id = message_id and public.chat_is_conversation_member(m.conversation_id)));
+drop policy if exists "chat_reactions_insert" on public.chat_message_reactions;
+create policy "chat_reactions_insert" on public.chat_message_reactions for insert
+  with check (user_id = auth.uid() and exists (select 1 from public.chat_messages m where m.id = message_id and public.chat_is_conversation_member(m.conversation_id)));
+drop policy if exists "chat_reactions_update" on public.chat_message_reactions;
+create policy "chat_reactions_update" on public.chat_message_reactions for update
+  using (user_id = auth.uid()) with check (user_id = auth.uid());
+drop policy if exists "chat_reactions_delete" on public.chat_message_reactions;
+create policy "chat_reactions_delete" on public.chat_message_reactions for delete
+  using (user_id = auth.uid());
+
+-- 5. 群聊资料 / 会话个人设置扩展
+alter table public.chat_conversations add column if not exists owner_id uuid references auth.users(id) on delete set null;
+alter table public.chat_conversations add column if not exists announcement text not null default '';
+
+alter table public.chat_conversation_members add column if not exists pinned boolean not null default false;
+alter table public.chat_conversation_members add column if not exists muted boolean not null default false;
+alter table public.chat_conversation_members add column if not exists cleared_at timestamptz;
+
+-- 6. 消息类型 / 附件 / 引用 / 撤回扩展
+alter table public.chat_messages add column if not exists msg_type text not null default 'text';
+do $$
+begin
+  alter table public.chat_messages add constraint chat_messages_msg_type_check check (msg_type in ('text', 'image', 'file'));
+exception when duplicate_object then null;
+end $$;
+alter table public.chat_messages add column if not exists attachment_url text;
+alter table public.chat_messages add column if not exists attachment_name text;
+alter table public.chat_messages add column if not exists attachment_size bigint;
+alter table public.chat_messages add column if not exists reply_to_id uuid references public.chat_messages(id) on delete set null;
+alter table public.chat_messages add column if not exists recalled boolean not null default false;
+create index if not exists chat_idx_messages_reply_to on public.chat_messages (reply_to_id);
+
+-- 撤回消息：本人 + 2 分钟内，置为撤回态并清空内容
+create or replace function public.chat_recall_message(msg_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  m public.chat_messages%rowtype;
+begin
+  if auth.uid() is null then raise exception 'Not authenticated'; end if;
+  select * into m from public.chat_messages where id = msg_id;
+  if not found then raise exception '消息不存在'; end if;
+  if m.sender_id <> auth.uid() then raise exception '只能撤回自己的消息'; end if;
+  if m.recalled then return; end if;
+  if m.created_at < now() - interval '2 minutes' then
+    raise exception '超过 2 分钟的消息无法撤回';
+  end if;
+  update public.chat_messages
+     set recalled = true, content = '', attachment_url = null
+   where id = msg_id;
+end;
+$$;
+
+-- 7. 群聊管理 RPC（创建群、邀请成员、改群名/公告、退群/解散）
+create or replace function public.chat_create_group(group_name text, member_ids uuid[] default '{}')
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  cid uuid;
+  uname text;
+begin
+  if auth.uid() is null then raise exception 'Not authenticated'; end if;
+  uname := left(trim(coalesce(group_name, '')), 40);
+  if uname = '' then uname := '新建群聊'; end if;
+  insert into public.chat_conversations (type, name, owner_id)
+  values ('group', uname, auth.uid())
+  returning id into cid;
+
+  insert into public.chat_conversation_members (conversation_id, user_id)
+  values (cid, auth.uid())
+  on conflict do nothing;
+
+  if member_ids is not null and array_length(member_ids, 1) is not null then
+    insert into public.chat_conversation_members (conversation_id, user_id)
+    select cid, u.id from auth.users u
+    where u.id = any(member_ids) and u.id <> auth.uid()
+    on conflict do nothing;
+  end if;
+  return cid;
+end;
+$$;
+
+create or replace function public.chat_invite_group_members(conv_id uuid, member_ids uuid[])
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is null then raise exception 'Not authenticated'; end if;
+  if not exists (
+    select 1 from public.chat_conversations c
+    where c.id = conv_id and c.type = 'group'
+  ) then
+    raise exception '群聊不存在';
+  end if;
+  if not public.chat_is_conversation_member(conv_id) then
+    raise exception '只有群成员才能邀请好友';
+  end if;
+  if member_ids is not null and array_length(member_ids, 1) is not null then
+    insert into public.chat_conversation_members (conversation_id, user_id)
+    select conv_id, u.id from auth.users u
+    where u.id = any(member_ids)
+    on conflict do nothing;
+  end if;
+end;
+$$;
+
+create or replace function public.chat_update_group(conv_id uuid, new_name text default null, new_announcement text default null)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is null then raise exception 'Not authenticated'; end if;
+  update public.chat_conversations
+     set name = case when new_name is not null and trim(new_name) <> '' then left(trim(new_name), 40) else name end,
+         announcement = coalesce(new_announcement, announcement)
+   where id = conv_id
+     and type = 'group'
+     and id <> '10000000-0000-0000-0000-000000000001'::uuid
+     and owner_id = auth.uid();
+  if not found then
+    raise exception '只有群主可以修改群名称和群公告';
+  end if;
+end;
+$$;
+
+create or replace function public.chat_leave_group(conv_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  own_id uuid;
+begin
+  if auth.uid() is null then raise exception 'Not authenticated'; end if;
+  select owner_id into own_id from public.chat_conversations
+   where id = conv_id and type = 'group' and id <> '10000000-0000-0000-0000-000000000001'::uuid;
+  if not found then
+    raise exception '该会话不可退出';
+  end if;
+  if own_id is not null and own_id = auth.uid() then
+    delete from public.chat_conversations where id = conv_id;
+  else
+    delete from public.chat_conversation_members where conversation_id = conv_id and user_id = auth.uid();
+  end if;
+end;
+$$;
+
+-- 8. Realtime 推送范围扩展
+alter table public.chat_conversations replica identity full;
+alter table public.chat_friend_requests replica identity full;
+alter table public.chat_message_reactions replica identity full;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.chat_friend_requests;
+exception when duplicate_object then null;
+end $$;
+do $$
+begin
+  alter publication supabase_realtime add table public.chat_message_reactions;
+exception when duplicate_object then null;
+end $$;
+do $$
+begin
+  alter publication supabase_realtime add table public.chat_conversations;
+exception when duplicate_object then null;
+end $$;
+do $$
+begin
+  alter publication supabase_realtime add table public.chat_conversation_members;
+exception when duplicate_object then null;
+end $$;
+
+-- 9. Supabase Storage：聊天图片/文件与个人头像（公开读取，登录用户可上传）
+insert into storage.buckets (id, name, public)
+values ('chat-uploads', 'chat-uploads', true)
+on conflict (id) do update set public = true;
+
+drop policy if exists "chat_uploads_public_read" on storage.objects;
+create policy "chat_uploads_public_read" on storage.objects
+  for select using (bucket_id = 'chat-uploads');
+
+drop policy if exists "chat_uploads_auth_insert" on storage.objects;
+create policy "chat_uploads_auth_insert" on storage.objects
+  for insert to authenticated with check (bucket_id = 'chat-uploads');
+
+drop policy if exists "chat_uploads_owner_update" on storage.objects;
+create policy "chat_uploads_owner_update" on storage.objects
+  for update to authenticated using (bucket_id = 'chat-uploads' and owner = auth.uid());
+
+drop policy if exists "chat_uploads_owner_delete" on storage.objects;
+create policy "chat_uploads_owner_delete" on storage.objects
+  for delete to authenticated using (bucket_id = 'chat-uploads' and owner = auth.uid());
