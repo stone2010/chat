@@ -30,6 +30,8 @@ export interface ChatBackend {
   markRead(conversationId: string): Promise<void>;
   openDirectChat(peerId: string): Promise<string>;
   listProfiles(): Promise<UserProfile[]>;
+  ensureLobbyJoined?(): Promise<void>;
+  listConversationMembers?(conversationId: string): Promise<UserProfile[]>;
   subscribe(cb: BackendCallbacks): () => void;
 }
 
@@ -159,6 +161,25 @@ export class SupabaseBackend implements ChatBackend {
     return Array.from(map.values()).sort((a, b) => a.username.localeCompare(b.username, 'zh-CN'));
   }
 
+  async ensureLobbyJoined(): Promise<void> {
+    try {
+      await this.client.rpc('chat_join_lobby');
+    } catch {
+      // best-effort idempotent join
+    }
+  }
+
+  async listConversationMembers(conversationId: string): Promise<UserProfile[]> {
+    const { data, error } = await this.client
+      .from('chat_conversation_members')
+      .select('user_id')
+      .eq('conversation_id', conversationId);
+    if (error || !data || data.length === 0) return [];
+    const ids = data.map((r: { user_id: string }) => r.user_id);
+    const { data: profs } = await this.client.from('chat_profiles').select('*').in('id', ids);
+    return (profs as UserProfile[]) || [];
+  }
+
   async loadConversations(): Promise<ConversationItem[]> {
     const uid = await this.ensureUser();
     const profileMap = await this.refreshProfiles();
@@ -174,6 +195,18 @@ export class SupabaseBackend implements ChatBackend {
     for (const row of myMemberships || []) {
       myMap.set(row.conversation_id, row.last_read_at);
       convIds.push(row.conversation_id);
+    }
+    if (convIds.length === 0) {
+      // Self-heal: make sure this user belongs to the public lobby, then retry once.
+      await this.ensureLobbyJoined();
+      const { data: retried } = await this.client
+        .from('chat_conversation_members')
+        .select('conversation_id, last_read_at')
+        .eq('user_id', uid);
+      for (const row of retried || []) {
+        myMap.set(row.conversation_id, row.last_read_at);
+        convIds.push(row.conversation_id);
+      }
     }
     if (convIds.length === 0) return [];
 
@@ -512,6 +545,16 @@ export class DemoBackend implements ChatBackend {
 
   async listProfiles(): Promise<UserProfile[]> {
     return this.state.profiles;
+  }
+
+  async ensureLobbyJoined(): Promise<void> {
+    return;
+  }
+
+  async listConversationMembers(conversationId: string): Promise<UserProfile[]> {
+    const conv = this.state.conversations.find((c) => c.id === conversationId);
+    const ids = conv?.memberIds || [];
+    return this.state.profiles.filter((p) => ids.includes(p.id));
   }
 
   async loadConversations(): Promise<ConversationItem[]> {

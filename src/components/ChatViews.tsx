@@ -616,6 +616,7 @@ interface ProfilePaneProps {
   onOpenConfig: () => void;
   onReplayOnboarding: () => void;
   isDesktop?: boolean;
+  embedded?: boolean;
 }
 
 export const ProfilePane: React.FC<ProfilePaneProps> = ({
@@ -629,6 +630,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
   onSignOut,
   onOpenConfig,
   onReplayOnboarding,
+  embedded,
 }) => {
   const [editing, setEditing] = useState(false);
   const [username, setUsername] = useState(profile.username);
@@ -653,9 +655,9 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
   };
 
   return (
-    <div className="h-full overflow-y-auto bg-md-bg pt-safe">
-      <div className="mx-auto w-full max-w-2xl px-4 pt-5 pb-10 sm:px-6">
-        <h1 className="px-1 pb-4 text-[22px] font-normal tracking-tight text-md-on-surface">我的</h1>
+    <div className={embedded ? '' : 'h-full overflow-y-auto bg-md-bg pt-safe'}>
+      <div className={embedded ? 'mx-auto w-full max-w-3xl px-6 pt-2 pb-10' : 'mx-auto w-full max-w-2xl px-4 pt-5 pb-10 sm:px-6'}>
+        {!embedded && <h1 className="px-1 pb-4 text-[22px] font-normal tracking-tight text-md-on-surface">我的</h1>}
 
         <div className="rounded-3xl border border-md-outline-variant bg-md-card p-5 sm:p-6">
           {!editing ? (
@@ -771,7 +773,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
             className="flex w-full items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
           >
             <span className="text-[15px] font-medium text-md-on-surface">关于</span>
-            <span className="text-[13px] text-md-secondary">v1.1.0</span>
+            <span className="text-[13px] text-md-secondary">v1.2.0</span>
           </a>
         </div>
 

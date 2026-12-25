@@ -11,11 +11,11 @@ import {
 import { OnboardingPage, ONBOARDING_KEY } from './pages/OnboardingPage';
 import { SupabaseSetupPage } from './pages/SupabaseSetupPage';
 import { AuthPage } from './pages/AuthPage';
+import { DesktopWeb } from './components/DesktopWeb';
 import {
   ChatRoomPane,
   ContactsPane,
   ConversationsPane,
-  NavRail,
   ProfilePane,
   TabBar,
   type TabKey,
@@ -50,7 +50,7 @@ export function App() {
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [tab, setTab] = useState<TabKey>('chats');
   const [toast, setToast] = useState<string | null>(null);
-  const desktopLayout = useIsDesktop(840);
+  const desktopLayout = useIsDesktop(960);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const t = localStorage.getItem('chat_theme_v1') as ThemeMode | null;
@@ -119,6 +119,8 @@ export function App() {
     );
   }, []);
 
+  const convRetryTimerRef = useRef<number | undefined>(undefined);
+
   const refreshConversations = useCallback(async () => {
     const b = backendRef.current;
     if (!b || screenRef.current !== 'main') return;
@@ -127,6 +129,13 @@ export function App() {
       setConversations(applyLocalReadFloor(list));
     } catch (e) {
       console.warn('refreshConversations', e);
+      // Retry once after a short delay so a transient network hiccup never leaves an empty list
+      window.clearTimeout(convRetryTimerRef.current);
+      convRetryTimerRef.current = window.setTimeout(() => {
+        const b2 = backendRef.current;
+        if (!b2 || screenRef.current !== 'main') return;
+        b2.loadConversations().then((list) => setConversations(applyLocalReadFloor(list))).catch(() => undefined);
+      }, 2500);
     }
   }, [applyLocalReadFloor]);
 
@@ -176,6 +185,7 @@ export function App() {
     setMyProfile(profile);
     setScreen('main');
     screenRef.current = 'main';
+    await b.ensureLobbyJoined?.();
     await Promise.all([refreshConversations(), refreshProfiles()]);
   }, [refreshConversations, refreshProfiles]);
 
@@ -372,6 +382,32 @@ export function App() {
   };
 
   // Loading splash
+  // On desktop web, land directly in the most relevant chat (lobby first) instead of a blank pane
+  useEffect(() => {
+    if (!desktopLayout || screen !== 'main' || tab === 'me' || activeConvId || conversations.length === 0) return;
+    if (activeConvRef.current) return;
+    const target = conversations.find((c) => c.type === 'group') || conversations[0];
+    const id = target.id;
+    activeConvRef.current = id;
+    setActiveConvId(id);
+    setTab('chats');
+    markReadLocally(id);
+    const b = backendRef.current;
+    if (!b) return;
+    (async () => {
+      try {
+        const msgs = await b.loadMessages(id);
+        if (activeConvRef.current === id) setMessages(msgs);
+        await b.markRead(id);
+        const maxMsgMs = msgs.reduce((acc, m) => Math.max(acc, new Date(m.created_at).getTime()), 0);
+        markReadLocally(id, maxMsgMs + 1);
+        await refreshConversations();
+      } catch {
+        // ignore initial auto-open hiccup
+      }
+    })();
+  }, [desktopLayout, screen, tab, activeConvId, conversations, markReadLocally, refreshConversations]);
+
   if (screen === 'loading') {
     return (
       <div className="flex h-full flex-col items-center justify-center bg-md-surface">
@@ -520,26 +556,40 @@ export function App() {
 
   if (isDesktop) {
     return (
-      <div className="flex h-full w-full overflow-hidden bg-md-surface text-md-on-surface">
-        <NavRail
-          tab={tab}
-          onChange={setTab}
-          unreadTotal={totalUnread}
+      <>
+        <DesktopWeb
+          backend={backend}
+          conversations={displayedConversations}
+          activeConvId={activeConvId}
+          activeConversation={activeConversation}
+          messages={messages}
+          profiles={profiles}
+          onlineIds={onlineIds}
+          myProfile={myProfile}
+          myId={myId}
+          email={backend.getCurrentUserEmail()}
+          isDemo={backend.mode === 'demo'}
           themeMode={themeMode}
-          onToggleTheme={() => setThemeMode(themeMode === 'dark' ? 'light' : 'dark')}
+          tab={tab}
+          onChangeTab={setTab}
+          onSelectConversation={handleSelectConversation}
+          onOpenDirect={handleOpenDirect}
+          onSend={handleSend}
+          onProfileUpdated={(p) => {
+            setMyProfile(p);
+            refreshProfiles();
+          }}
+          onSignOut={handleSignOut}
+          onOpenConfig={openConfigScreen}
+          onReplayOnboarding={handleReplayOnboarding}
+          onChangeTheme={setThemeMode}
+          onRetryLobby={async () => {
+            await backend.ensureLobbyJoined?.();
+            await refreshConversations();
+          }}
         />
-        <div className="flex h-full w-[336px] shrink-0 flex-col border-r border-md-outline-variant bg-md-bg">
-          {tab === 'contacts' ? (
-            <ContactsPane profiles={profiles} onlineIds={onlineIds} myId={myId} onOpenDirect={handleOpenDirect} isDesktop />
-          ) : (
-            convListNode
-          )}
-        </div>
-        <div className="flex h-full min-w-0 flex-1 flex-col bg-md-surface">
-          {tab === 'me' ? profileNode : chatRoomNode(true)}
-        </div>
         {toast && <Toast msg={toast} />}
-      </div>
+      </>
     );
   }
 
