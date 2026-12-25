@@ -29,6 +29,7 @@ export interface BackendCallbacks {
   onDirectoryChange: () => void;
   onPresenceChange: (onlineIds: Set<string>) => void;
   onSubscribed?: () => void;
+  onRealtimeStatus?: (ok: boolean) => void;
 }
 
 export interface ConversationSettingsPatch {
@@ -50,10 +51,13 @@ export interface ChatBackend {
   updateMyProfile(patch: Partial<Pick<UserProfile, 'username' | 'bio' | 'avatar_url'>>): Promise<UserProfile>;
   loadConversations(): Promise<ConversationItem[]>;
   loadMessages(conversationId: string): Promise<MessageItem[]>;
+  loadMessagesAfter?(conversationId: string, afterIso: string): Promise<MessageItem[]>;
+  loadMessagesBefore?(conversationId: string, beforeIso: string, limit?: number): Promise<MessageItem[]>;
+  loadMessagesAround?(conversationId: string, messageId: string): Promise<MessageItem[]>;
   sendMessage(conversationId: string, content: string, replyToId?: string | null): Promise<MessageItem>;
   markRead(conversationId: string): Promise<void>;
   openDirectChat(peerId: string): Promise<string>;
-  listProfiles(): Promise<UserProfile[]>;
+  listProfiles(forceRefresh?: boolean): Promise<UserProfile[]>;
   ensureLobbyJoined?(): Promise<void>;
   listConversationMembers?(conversationId: string): Promise<UserProfile[]>;
 
@@ -69,6 +73,7 @@ export interface ChatBackend {
   recallMessage(messageId: string): Promise<void>;
   toggleReaction(messageId: string, emoji: string): Promise<void>;
   loadReactions(conversationId: string): Promise<Array<{ message_id: string; user_id: string; emoji: string }>>;
+  loadReactionsByIds?(messageIds: string[]): Promise<Array<{ message_id: string; user_id: string; emoji: string }>>;
   sendAttachment(conversationId: string, file: File, kind: 'image' | 'file', replyToId?: string | null): Promise<MessageItem>;
   uploadAvatar(file: File): Promise<string>;
   changePassword(newPassword: string): Promise<void>;
@@ -80,6 +85,7 @@ export interface ChatBackend {
   inviteGroupMembers(conversationId: string, memberIds: string[]): Promise<void>;
   updateGroupInfo(conversationId: string, patch: { name?: string; announcement?: string }): Promise<void>;
   leaveGroup(conversationId: string): Promise<void>;
+  removeGroupMember?(conversationId: string, targetUserId: string): Promise<void>;
 
   subscribe(cb: BackendCallbacks): () => void;
 }
@@ -120,7 +126,6 @@ export class SupabaseBackend implements ChatBackend {
   private email: string | null = null;
   private profilesCache = new Map<string, UserProfile>();
   private remarksCache: Record<string, string> = {};
-  private lastBgProfileSync = 0;
 
   constructor(cfg: SupabaseConfig) {
     this.client = getSupabaseClient(cfg);
@@ -199,10 +204,24 @@ export class SupabaseBackend implements ChatBackend {
   }
 
   async signOut(): Promise<void> {
-    await this.client.auth.signOut();
+    // scope: 'local' 只退出当前设备，不把同账号的手机端一起踢下线；限时等待避免网络卡死时退不出
+    try {
+      await Promise.race([
+        this.client.auth.signOut({ scope: 'local' }).catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    } catch {
+      // ignore network errors on sign-out
+    }
+    try {
+      localStorage.removeItem('chat_auth_token');
+    } catch {
+      // ignore storage errors
+    }
     this.userId = null;
     this.email = null;
     this.remarksCache = {};
+    this.profilesCache = new Map();
   }
 
   async getMyProfile(): Promise<UserProfile | null> {
@@ -252,8 +271,8 @@ export class SupabaseBackend implements ChatBackend {
     return this.profilesCache;
   }
 
-  async listProfiles(): Promise<UserProfile[]> {
-    const map = await this.refreshProfiles();
+  async listProfiles(forceRefresh = true): Promise<UserProfile[]> {
+    const map = forceRefresh || this.profilesCache.size === 0 ? await this.refreshProfiles() : this.profilesCache;
     return Array.from(map.values())
       .map((p) => ({ ...p, remark: this.remarksCache[p.id] || null }))
       .sort((a, b) => (a.remark || a.username).localeCompare(b.remark || b.username, 'zh-CN'));
@@ -280,7 +299,6 @@ export class SupabaseBackend implements ChatBackend {
 
   async loadFriends(): Promise<FriendData> {
     const uid = await this.ensureUser();
-    await this.refreshProfiles();
     const { data, error } = await this.client
       .from('chat_friend_requests')
       .select('*')
@@ -288,24 +306,40 @@ export class SupabaseBackend implements ChatBackend {
       .order('created_at', { ascending: false })
       .limit(200);
     if (error) throw new Error(error.message);
+
+    const rawRows = (data || []) as FriendRequestItem[];
+    const otherIds = Array.from(new Set(rawRows.map((r) => (r.addressee_id === uid ? r.requester_id : r.addressee_id))));
+    const missingIds = otherIds.filter((id) => !this.profilesCache.has(id));
+    if (this.profilesCache.size === 0 || missingIds.length > 0) {
+      if (missingIds.length > 0 && this.profilesCache.size > 0) {
+        const { data: profs } = await this.client.from('chat_profiles').select('*').in('id', missingIds);
+        for (const p of (profs || []) as UserProfile[]) this.profilesCache.set(p.id, p);
+        await this.refreshRemarks();
+      } else {
+        await this.refreshProfiles();
+      }
+    }
+
     const friendSet = new Set<string>();
-    const incoming: FriendRequestItem[] = [];
-    const outgoing: FriendRequestItem[] = [];
-    for (const raw of (data || []) as FriendRequestItem[]) {
+    const latestIn = new Map<string, FriendRequestItem>();
+    const latestOut = new Map<string, FriendRequestItem>();
+    for (const raw of rawRows) {
       const isIncoming = raw.addressee_id === uid;
       const otherId = isIncoming ? raw.requester_id : raw.addressee_id;
-      const item: FriendRequestItem = { ...raw, profile: this.profilesCache.get(otherId) };
       if (raw.status === 'accepted') friendSet.add(otherId);
-      if (isIncoming) incoming.push(item);
-      else outgoing.push(item);
+      const targetMap = isIncoming ? latestIn : latestOut;
+      // 已按 created_at desc 排序，每个联系人只保留最新一条申请（QQ 新朋友按人去重）
+      if (!targetMap.has(otherId)) {
+        targetMap.set(otherId, { ...raw, profile: this.profilesCache.get(otherId) });
+      }
     }
     const sortReq = (a: FriendRequestItem, b: FriendRequestItem) => {
       if (a.status === 'pending' && b.status !== 'pending') return -1;
       if (b.status === 'pending' && a.status !== 'pending') return 1;
       return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
     };
-    incoming.sort(sortReq);
-    outgoing.sort(sortReq);
+    const incoming = Array.from(latestIn.values()).sort(sortReq);
+    const outgoing = Array.from(latestOut.values()).sort(sortReq);
     return { incoming, outgoing, friendIds: Array.from(friendSet) };
   }
 
@@ -324,6 +358,13 @@ export class SupabaseBackend implements ChatBackend {
       if (error) throw new Error(error.message);
       return;
     }
+    // 清理历史已拒绝旧记录，避免双方互删/重加后表内堆积多条重复关系行
+    await this.client
+      .from('chat_friend_requests')
+      .delete()
+      .eq('status', 'rejected')
+      .or(`and(requester_id.eq.${uid},addressee_id.eq.${peerId}),and(requester_id.eq.${peerId},addressee_id.eq.${uid})`)
+      .then(() => undefined, () => undefined);
     const { error } = await this.client.from('chat_friend_requests').insert({
       requester_id: uid,
       addressee_id: peerId,
@@ -478,83 +519,150 @@ export class SupabaseBackend implements ChatBackend {
     return items;
   }
 
-  async loadMessages(conversationId: string): Promise<MessageItem[]> {
-    // 并行拉取用户资料、成员清空水位与最新消息，避免 5~6 次跨洲串行请求拖慢切换
-    const [uid, profileMap, memberRes, msgRes] = await Promise.all([
-      this.ensureUser(),
-      this.profilesCache.size > 0 ? Promise.resolve(this.profilesCache) : this.refreshProfiles(),
-      this.client
-        .from('chat_conversation_members')
-        .select('cleared_at')
-        .eq('conversation_id', conversationId)
-        .eq('user_id', this.userId || '')
-        .maybeSingle(),
-      this.client
-        .from('chat_messages')
-        .select('id, conversation_id, sender_id, content, created_at, msg_type, attachment_url, attachment_name, attachment_size, reply_to_id, recalled')
-        .eq('conversation_id', conversationId)
-        .order('created_at', { ascending: false })
-        .limit(300),
-    ]);
-    void uid;
-    if (msgRes.error) throw new Error(msgRes.error.message);
-    const clearedAt = (memberRes.data?.cleared_at as string | null) || null;
-    const clearedMs = clearedAt ? new Date(clearedAt).getTime() : 0;
-    const rows = ((msgRes.data || []) as MessageItem[])
-      .filter((m) => new Date(m.created_at).getTime() > clearedMs)
-      .reverse();
-    if (rows.length === 0) return [];
+  private static readonly MSG_SELECT = 'id, conversation_id, sender_id, content, created_at, msg_type, attachment_url, attachment_name, attachment_size, reply_to_id, recalled';
 
-    const ids = rows.map((m) => m.id);
-    const replyIds = Array.from(new Set(rows.map((m) => m.reply_to_id).filter((x): x is string => !!x && !ids.includes(x))));
+  private async profileMapEnsuring(rows: MessageItem[]): Promise<Map<string, UserProfile>> {
+    const missing = rows.some((m) => !this.profilesCache.has(m.sender_id));
+    if (this.profilesCache.size === 0 || missing) {
+      await Promise.race([
+        this.refreshProfiles().catch(() => this.profilesCache),
+        new Promise<Map<string, UserProfile>>((resolve) => setTimeout(() => resolve(this.profilesCache), 1800)),
+      ]);
+    }
+    return this.profilesCache;
+  }
+
+  private async hydrateMessageRows(rows: MessageItem[], profileMap: Map<string, UserProfile>): Promise<MessageItem[]> {
+    if (rows.length === 0) return [];
+    const sorted = [...rows].sort((a, b) => a.created_at.localeCompare(b.created_at));
+    const ids = sorted.map((m) => m.id);
+    const idSet = new Set(ids);
+    const replyIds = Array.from(new Set(sorted.map((m) => m.reply_to_id).filter((x): x is string => !!x && !idSet.has(x))));
 
     const [reactionsRes, missingRepliesRes] = await Promise.all([
-      this.client.from('chat_message_reactions').select('message_id, user_id, emoji').in('message_id', ids),
+      this.client
+        .from('chat_message_reactions')
+        .select('message_id, user_id, emoji')
+        .in('message_id', ids)
+        .limit(2000)
+        .then((r) => r, () => ({ data: [] as any[] })),
       replyIds.length > 0
-        ? this.client.from('chat_messages').select('id, sender_id, content, msg_type, recalled').in('id', replyIds)
+        ? Promise.race([
+            this.client
+              .from('chat_messages')
+              .select('id, sender_id, content, msg_type, recalled')
+              .in('id', replyIds)
+              .then((r) => r, () => ({ data: [] as any[] })),
+            new Promise<{ data: any[] }>((resolve) => setTimeout(() => resolve({ data: [] }), 3500)),
+          ])
         : Promise.resolve({ data: [] as any[] }),
     ]);
 
     const reactionRows = (reactionsRes.data || []) as Array<{ message_id: string; user_id: string; emoji: string }>;
-    const byId = new Map<string, MessageItem>();
-    for (const m of rows) {
-      byId.set(m.id, {
+    const byId = new Map<string, { id: string; sender_id: string; content: string; msg_type?: MessageType; recalled?: boolean }>();
+    for (const r of sorted) byId.set(r.id, r);
+    for (const r of (missingRepliesRes.data || []) as any[]) {
+      if (!byId.has(r.id)) byId.set(r.id, r);
+    }
+    return sorted.map((m) => {
+      const target = m.reply_to_id ? byId.get(m.reply_to_id) : undefined;
+      return {
         ...m,
         sender_name: this.displayNameOf(m.sender_id),
         sender_username: profileMap.get(m.sender_id)?.username || m.sender_id,
         sender_color: profileMap.get(m.sender_id)?.avatar_color || '#0B57D0',
         sender_avatar_url: profileMap.get(m.sender_id)?.avatar_url || null,
         reactions: summarizeReactions(reactionRows, m.id),
-      });
-    }
-    for (const r of (missingRepliesRes.data || []) as any[]) {
-      byId.set(r.id, {
-        ...(r as MessageItem),
-        sender_name: this.displayNameOf(r.sender_id),
-        reactions: [],
-      } as MessageItem);
-    }
-    for (const m of rows) {
-      const full = byId.get(m.id)!;
-      m.sender_name = full.sender_name;
-      m.sender_username = full.sender_username;
-      m.sender_color = full.sender_color;
-      m.sender_avatar_url = full.sender_avatar_url;
-      m.reactions = full.reactions;
-      if (m.reply_to_id) {
-        const target = byId.get(m.reply_to_id);
-        m.reply_to = target
+        reply_to: target
           ? {
               id: target.id,
-              sender_name: target.sender_name,
+              sender_name: this.displayNameOf(target.sender_id),
               content: target.recalled ? '' : target.content || '',
               msg_type: target.msg_type || 'text',
               recalled: !!target.recalled,
             }
-          : null;
-      }
-    }
-    return rows;
+          : null,
+      };
+    });
+  }
+
+  async loadMessages(conversationId: string): Promise<MessageItem[]> {
+    // cleared_at 与入群水位 joined_at 已由数据库 RLS 在服务端过滤，无需额外查成员行，首屏只取最新 60 条
+    const [, msgRes] = await Promise.all([
+      this.profilesCache.size > 0 ? Promise.resolve(this.profilesCache) : this.refreshProfiles(),
+      this.client
+        .from('chat_messages')
+        .select(SupabaseBackend.MSG_SELECT)
+        .eq('conversation_id', conversationId)
+        .order('created_at', { ascending: false })
+        .limit(60),
+    ]);
+    if (msgRes.error) throw new Error(msgRes.error.message);
+    const rows = ((msgRes.data || []) as MessageItem[]).reverse();
+    const profileMap = await this.profileMapEnsuring(rows);
+    return this.hydrateMessageRows(rows, profileMap);
+  }
+
+  async loadMessagesAfter(conversationId: string, afterIso: string): Promise<MessageItem[]> {
+    const { data, error } = await this.client
+      .from('chat_messages')
+      .select(SupabaseBackend.MSG_SELECT)
+      .eq('conversation_id', conversationId)
+      .gt('created_at', afterIso)
+      .order('created_at', { ascending: true })
+      .limit(80);
+    if (error) throw new Error(error.message);
+    const rows = (data || []) as MessageItem[];
+    if (rows.length === 0) return [];
+    const profileMap = await this.profileMapEnsuring(rows);
+    return this.hydrateMessageRows(rows, profileMap);
+  }
+
+  async loadMessagesBefore(conversationId: string, beforeIso: string, limit = 60): Promise<MessageItem[]> {
+    const { data, error } = await this.client
+      .from('chat_messages')
+      .select(SupabaseBackend.MSG_SELECT)
+      .eq('conversation_id', conversationId)
+      .lt('created_at', beforeIso)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) throw new Error(error.message);
+    const rows = ((data || []) as MessageItem[]).reverse();
+    const profileMap = await this.profileMapEnsuring(rows);
+    return this.hydrateMessageRows(rows, profileMap);
+  }
+
+  async loadMessagesAround(conversationId: string, messageId: string): Promise<MessageItem[]> {
+    const { data: targetData } = await this.client
+      .from('chat_messages')
+      .select('id, created_at')
+      .eq('id', messageId)
+      .eq('conversation_id', conversationId)
+      .maybeSingle();
+    if (!targetData) return [];
+    const centerIso = (targetData as { created_at: string }).created_at;
+    const [olderRes, newerRes] = await Promise.all([
+      this.client
+        .from('chat_messages')
+        .select(SupabaseBackend.MSG_SELECT)
+        .eq('conversation_id', conversationId)
+        .lte('created_at', centerIso)
+        .order('created_at', { ascending: false })
+        .limit(30),
+      this.client
+        .from('chat_messages')
+        .select(SupabaseBackend.MSG_SELECT)
+        .eq('conversation_id', conversationId)
+        .gt('created_at', centerIso)
+        .order('created_at', { ascending: true })
+        .limit(30),
+    ]);
+    const map = new Map<string, MessageItem>();
+    for (const r of ((olderRes.data || []) as MessageItem[])) map.set(r.id, r);
+    for (const r of ((newerRes.data || []) as MessageItem[])) map.set(r.id, r);
+    const merged = Array.from(map.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
+    const profileMap = await this.profileMapEnsuring(merged);
+    return this.hydrateMessageRows(merged, profileMap);
   }
 
   async loadReactions(conversationId: string): Promise<Array<{ message_id: string; user_id: string; emoji: string }>> {
@@ -563,42 +671,47 @@ export class SupabaseBackend implements ChatBackend {
       .select('id')
       .eq('conversation_id', conversationId)
       .order('created_at', { ascending: false })
-      .limit(500);
+      .limit(80);
     const msgIds = (msgs || []).map((m: { id: string }) => m.id);
-    if (msgIds.length === 0) return [];
+    return this.loadReactionsByIds(msgIds);
+  }
+
+  async loadReactionsByIds(messageIds: string[]): Promise<Array<{ message_id: string; user_id: string; emoji: string }>> {
+    const ids = messageIds.slice(-120);
+    if (ids.length === 0) return [];
     const { data } = await this.client
       .from('chat_message_reactions')
       .select('message_id, user_id, emoji')
-      .in('message_id', msgIds)
-      .limit(2000);
+      .in('message_id', ids)
+      .limit(1500);
     return (data || []) as Array<{ message_id: string; user_id: string; emoji: string }>;
   }
 
   async sendMessage(conversationId: string, content: string, replyToId?: string | null): Promise<MessageItem> {
     const uid = await this.ensureUser();
     if (this.profilesCache.size === 0) await this.refreshProfiles();
-    const trimmed = content.trim();
+    const text = content.slice(0, 5000);
+    if (!text.trim()) throw new Error('不能发送空白消息');
     const { data, error } = await this.client
       .from('chat_messages')
-      .insert({ conversation_id: conversationId, sender_id: uid, content: trimmed, reply_to_id: replyToId || null })
-      .select('id, conversation_id, sender_id, content, created_at, msg_type, attachment_url, attachment_name, attachment_size, reply_to_id, recalled')
+      .insert({ conversation_id: conversationId, sender_id: uid, content: text, reply_to_id: replyToId || null })
+      .select(SupabaseBackend.MSG_SELECT)
       .single();
     if (error) throw new Error(error.message);
     const row = data as MessageItem;
-    // markRead 与引用预览并行执行，避免串行多一次跨洲往返拖慢发送
-    const [, previewRes] = await Promise.all([
-      this.markRead(conversationId).catch(() => undefined),
-      row.reply_to_id
-        ? this.client
-            .from('chat_messages')
-            .select('id, sender_id, content, msg_type, recalled')
-            .eq('id', row.reply_to_id)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
-    ]);
+    // 已读标记不阻塞本地回显（服务端时钟 RPC）；引用预览带超时熔断，避免拖慢发送回显
+    this.markRead(conversationId).catch(() => undefined);
     let replyPreview: ReplyPreview | null = null;
-    if (previewRes.data) {
-      replyPreview = toReplyPreview(previewRes.data as { id: string; sender_id: string; content: string; msg_type?: string | null; recalled?: boolean }, (id) => this.displayNameOf(id));
+    if (row.reply_to_id) {
+      try {
+        const res = await Promise.race([
+          this.client.from('chat_messages').select('id, sender_id, content, msg_type, recalled').eq('id', row.reply_to_id).maybeSingle(),
+          new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 1200)),
+        ]);
+        if (res.data) replyPreview = toReplyPreview(res.data, (id) => this.displayNameOf(id));
+      } catch {
+        // best-effort quote preview
+      }
     }
     return {
       ...row,
@@ -612,9 +725,9 @@ export class SupabaseBackend implements ChatBackend {
   }
 
   private async insertMessageRow(conversationId: string, row: Partial<MessageItem>, extra: Partial<MessageItem> = {}): Promise<MessageItem> {
-    const { data, error } = await this.client.from('chat_messages').insert(row).select('*').single();
+    const { data, error } = await this.client.from('chat_messages').insert(row).select(SupabaseBackend.MSG_SELECT).single();
     if (error) throw new Error(error.message);
-    await this.markRead(conversationId);
+    this.markRead(conversationId).catch(() => undefined);
     const uid = this.userId!;
     return {
       ...(data as MessageItem),
@@ -629,7 +742,8 @@ export class SupabaseBackend implements ChatBackend {
 
   async sendAttachment(conversationId: string, file: File, kind: 'image' | 'file', replyToId?: string | null): Promise<MessageItem> {
     const uid = await this.ensureUser();
-    await this.refreshProfiles();
+    if (file.size > 50 * 1024 * 1024) throw new Error('文件大小不能超过 50MB');
+    if (!this.profilesCache.has(uid)) await this.refreshProfiles();
     const path = `${uid}/${kind}/${Date.now()}_${safeStorageName(file.name)}`;
     const { error: upErr } = await this.client.storage.from('chat-uploads').upload(path, file, {
       upsert: false,
@@ -641,8 +755,15 @@ export class SupabaseBackend implements ChatBackend {
 
     let replyPreview: ReplyPreview | null = null;
     if (replyToId) {
-      const { data: rp } = await this.client.from('chat_messages').select('id, sender_id, content, msg_type, recalled').eq('id', replyToId).maybeSingle();
-      if (rp) replyPreview = toReplyPreview(rp, (id) => this.displayNameOf(id));
+      try {
+        const { data: rp } = await Promise.race([
+          this.client.from('chat_messages').select('id, sender_id, content, msg_type, recalled').eq('id', replyToId).maybeSingle(),
+          new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 1200)),
+        ]);
+        if (rp) replyPreview = toReplyPreview(rp, (id) => this.displayNameOf(id));
+      } catch {
+        // best-effort quote preview
+      }
     }
     return this.insertMessageRow(
       conversationId,
@@ -709,32 +830,55 @@ export class SupabaseBackend implements ChatBackend {
 
   async searchMessages(query: string): Promise<MessageItem[]> {
     await this.ensureUser();
-    const map = await this.refreshProfiles();
-    const cleaned = query.replace(/[%_]/g, '').trim();
+    const cleaned = query.trim();
     if (!cleaned) return [];
-    const { data, error } = await this.client
-      .from('chat_messages')
-      .select('id, conversation_id, sender_id, content, created_at, msg_type')
-      .eq('recalled', false)
-      .eq('msg_type', 'text')
-      .ilike('content', `%${cleaned}%`)
-      .order('created_at', { ascending: false })
-      .limit(30);
-    if (error) return [];
-    return ((data || []) as MessageItem[]).map((m) => ({
+    // 单次轻量 RPC：只搜索本人未清除/未退群可见的文本消息，且不回拉全量 profiles
+    const { data, error } = await this.client.rpc('chat_search_messages', { search_q: cleaned });
+    let rows: MessageItem[] = [];
+    if (!error && Array.isArray(data)) {
+      rows = (data as Array<Partial<MessageItem>>).map((r) => ({
+        id: String(r.id),
+        conversation_id: String(r.conversation_id),
+        sender_id: String(r.sender_id),
+        content: String(r.content || ''),
+        created_at: String(r.created_at),
+        msg_type: (r.msg_type as MessageType) || 'text',
+      }));
+    } else if (error) {
+      // RPC 未部署时兜底（仍只走缓存资料）
+      const { data: fallback } = await this.client
+        .from('chat_messages')
+        .select('id, conversation_id, sender_id, content, created_at, msg_type')
+        .eq('recalled', false)
+        .eq('msg_type', 'text')
+        .ilike('content', `%${cleaned.replace(/[%_]/g, '')}%`)
+        .order('created_at', { ascending: false })
+        .limit(30);
+      rows = (fallback || []) as MessageItem[];
+    }
+    // 只为结果中出现但未缓存的发送者补拉一次资料
+    const missing = Array.from(new Set(rows.map((m) => m.sender_id).filter((id) => !this.profilesCache.has(id))));
+    if (missing.length > 0) {
+      const { data: profs } = await this.client.from('chat_profiles').select('*').in('id', missing);
+      for (const p of (profs || []) as UserProfile[]) this.profilesCache.set(p.id, p);
+    }
+    return rows.map((m) => ({
       ...m,
       sender_name: this.displayNameOf(m.sender_id),
-      sender_username: map.get(m.sender_id)?.username || m.sender_id,
+      sender_username: this.profilesCache.get(m.sender_id)?.username || m.sender_id,
     }));
   }
 
   async markRead(conversationId: string): Promise<void> {
     const uid = await this.ensureUser();
-    await this.client
-      .from('chat_conversation_members')
-      .update({ last_read_at: new Date().toISOString() })
-      .eq('conversation_id', conversationId)
-      .eq('user_id', uid);
+    const { error } = await this.client.rpc('chat_mark_read', { conv_id: conversationId });
+    if (error) {
+      await this.client
+        .from('chat_conversation_members')
+        .update({ last_read_at: new Date().toISOString() })
+        .eq('conversation_id', conversationId)
+        .eq('user_id', uid);
+    }
   }
 
   async updateConversationSettings(conversationId: string, patch: ConversationSettingsPatch): Promise<void> {
@@ -798,15 +942,16 @@ export class SupabaseBackend implements ChatBackend {
     if (error) throw new Error(error.message);
   }
 
+  async removeGroupMember(conversationId: string, targetUserId: string): Promise<void> {
+    await this.ensureUser();
+    const { error } = await this.client.rpc('chat_remove_group_member', { conv_id: conversationId, target_user_id: targetUserId });
+    if (error) throw new Error(error.message);
+  }
+
   private async hydrateRealtimeMessage(raw: MessageItem): Promise<MessageItem> {
-    // 发送者资料已在缓存则立即用缓存渲染（后台异步刷新），避免每次收消息都串行多等 2~4 秒跨洲查询
-    if (this.profilesCache.has(raw.sender_id)) {
-      const now = Date.now();
-      if (now - this.lastBgProfileSync > 10000) {
-        this.lastBgProfileSync = now;
-        this.refreshProfiles().catch(() => undefined);
-      }
-    } else {
+    // 发送者资料已在缓存则立即用缓存渲染；资料变更由 chat_profiles Realtime 订阅驱动刷新，
+    // 普通收消息不再附带全量 chat_profiles / chat_remarks 拉取（仅未知新发送者补拉一次）
+    if (!this.profilesCache.has(raw.sender_id)) {
       await Promise.race([
         this.refreshProfiles().catch(() => undefined),
         new Promise((resolve) => setTimeout(resolve, 1500)),
@@ -843,6 +988,7 @@ export class SupabaseBackend implements ChatBackend {
     const uid = this.userId;
     let disposed = false;
     let channel: ReturnType<SupabaseClient['channel']> | null = null;
+    let profileSubTimer: ReturnType<typeof setTimeout> | null = null;
 
     const start = async () => {
       try {
@@ -867,14 +1013,13 @@ export class SupabaseBackend implements ChatBackend {
             msg = { ...raw, reactions: [] };
           }
           if (disposed) return;
+          // 普通收发消息不再触发全量 profiles/remarks 拉取；侧栏预览由 App 统一防抖刷新
           cb.onMessage(msg);
-          cb.onDirectoryChange();
         })
         .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_messages' }, async (payload) => {
           const msg = await this.hydrateRealtimeMessage(payload.new as MessageItem);
           if (disposed) return;
           cb.onMessageUpdate?.(msg);
-          cb.onDirectoryChange();
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_message_reactions' }, () => {
           cb.onReactionChange?.();
@@ -886,11 +1031,19 @@ export class SupabaseBackend implements ChatBackend {
           cb.onGroupEvent?.();
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_conversation_members' }, (payload) => {
-          // 仅在拉人/退群等成员增减时刷新；已读/置顶/免打扰的 UPDATE 本地已乐观处理，避免自激拉取
+          // 仅在拉人/退群/被移出等成员增减时刷新；已读/置顶/免打扰的 UPDATE 本地已乐观处理
           if (payload.eventType === 'INSERT' || payload.eventType === 'DELETE') cb.onGroupEvent?.();
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_profiles' }, () => {
-          this.refreshProfiles().then(() => cb.onDirectoryChange());
+          // 昵称/头像/签名批量变更合并为一次资料刷新；App 层随后直接读缓存，不二次拉表
+          if (profileSubTimer) clearTimeout(profileSubTimer);
+          profileSubTimer = setTimeout(() => {
+            this.refreshProfiles()
+              .catch(() => this.profilesCache)
+              .then(() => {
+                if (!disposed) cb.onDirectoryChange();
+              });
+          }, 500);
         })
         .on('presence', { event: 'sync' }, () => {
           if (!channel) return;
@@ -899,8 +1052,11 @@ export class SupabaseBackend implements ChatBackend {
         })
         .subscribe((status) => {
           if (status === 'SUBSCRIBED' && uid && channel) {
+            cb.onRealtimeStatus?.(true);
             channel.track({ online_at: new Date().toISOString() }).catch(() => undefined);
             cb.onSubscribed?.();
+          } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            cb.onRealtimeStatus?.(false);
           }
         });
     };
@@ -915,6 +1071,7 @@ export class SupabaseBackend implements ChatBackend {
 
     return () => {
       disposed = true;
+      if (profileSubTimer) clearTimeout(profileSubTimer);
       authSub.subscription.unsubscribe();
       if (channel) this.client.removeChannel(channel);
     };
@@ -1110,7 +1267,8 @@ export class DemoBackend implements ChatBackend {
     return this.state.me;
   }
 
-  async listProfiles(): Promise<UserProfile[]> {
+  async listProfiles(_forceRefresh = true): Promise<UserProfile[]> {
+    void _forceRefresh;
     return this.state.profiles.map((p) => ({ ...p, remark: this.state.remarks?.[p.id] || null }));
   }
 
@@ -1130,17 +1288,18 @@ export class DemoBackend implements ChatBackend {
     const uid = this.state.me.id;
     const reqs = this.state.friendRequests || [];
     const friendIds = new Set<string>();
-    const incoming: FriendRequestItem[] = [];
-    const outgoing: FriendRequestItem[] = [];
+    const incomingMap = new Map<string, FriendRequestItem>();
+    const outgoingMap = new Map<string, FriendRequestItem>();
     for (const r of reqs) {
       const inc = r.addressee_id === uid;
       const otherId = inc ? r.requester_id : r.addressee_id;
       const item = { ...r, profile: this.state.profiles.find((p) => p.id === otherId) };
       if (r.status === 'accepted') friendIds.add(otherId);
-      if (inc) incoming.push(item);
-      else outgoing.push(item);
+      const map = inc ? incomingMap : outgoingMap;
+      const cur = map.get(otherId);
+      if (!cur || new Date(r.created_at).getTime() > new Date(cur.created_at).getTime()) map.set(otherId, item);
     }
-    return { incoming, outgoing, friendIds: Array.from(friendIds) };
+    return { incoming: Array.from(incomingMap.values()), outgoing: Array.from(outgoingMap.values()), friendIds: Array.from(friendIds) };
   }
 
   async sendFriendRequest(peerId: string, verifyMsg = ''): Promise<void> {
@@ -1253,23 +1412,56 @@ export class DemoBackend implements ChatBackend {
       });
   }
 
-  async loadMessages(conversationId: string): Promise<MessageItem[]> {
+  private decorateDemoMessages(list: MessageItem[]): MessageItem[] {
+    return list.map((m) => {
+      const target = m.reply_to_id ? this.state.messages.find((x) => x.id === m.reply_to_id) : undefined;
+      return {
+        ...m,
+        sender_name: this.nameOf(m.sender_id),
+        sender_username: this.state.profiles.find((p) => p.id === m.sender_id)?.username || m.sender_id,
+        reply_to: target
+          ? { id: target.id, sender_name: this.nameOf(target.sender_id), content: target.content, msg_type: target.msg_type || 'text', recalled: !!target.recalled }
+          : null,
+        reactions: m.reactions || [],
+      };
+    });
+  }
+
+  private visibleDemoMessages(conversationId: string): MessageItem[] {
     const clearedAt = this.state.convSettings?.[conversationId]?.clearedAt;
     const clearedMs = clearedAt ? new Date(clearedAt).getTime() : 0;
     return this.state.messages
       .filter((m) => m.conversation_id === conversationId && new Date(m.created_at).getTime() > clearedMs)
-      .map((m) => {
-        const target = m.reply_to_id ? this.state.messages.find((x) => x.id === m.reply_to_id) : undefined;
-        return {
-          ...m,
-          sender_name: this.nameOf(m.sender_id),
-          sender_username: this.state.profiles.find((p) => p.id === m.sender_id)?.username || m.sender_id,
-          reply_to: target
-            ? { id: target.id, sender_name: this.nameOf(target.sender_id), content: target.content, msg_type: target.msg_type || 'text', recalled: !!target.recalled }
-            : null,
-          reactions: m.reactions || [],
-        };
-      });
+      .sort((a, b) => a.created_at.localeCompare(b.created_at));
+  }
+
+  async loadMessages(conversationId: string): Promise<MessageItem[]> {
+    return this.decorateDemoMessages(this.visibleDemoMessages(conversationId).slice(-60));
+  }
+
+  async loadMessagesAfter(conversationId: string, afterIso: string): Promise<MessageItem[]> {
+    return this.decorateDemoMessages(this.visibleDemoMessages(conversationId).filter((m) => m.created_at > afterIso));
+  }
+
+  async loadMessagesBefore(conversationId: string, beforeIso: string, limit = 60): Promise<MessageItem[]> {
+    return this.decorateDemoMessages(this.visibleDemoMessages(conversationId).filter((m) => m.created_at < beforeIso).slice(-limit));
+  }
+
+  async loadMessagesAround(conversationId: string, messageId: string): Promise<MessageItem[]> {
+    const all = this.visibleDemoMessages(conversationId);
+    const idx = all.findIndex((m) => m.id === messageId);
+    if (idx < 0) return [];
+    return this.decorateDemoMessages(all.slice(Math.max(0, idx - 30), idx + 31));
+  }
+
+  async loadReactionsByIds(messageIds: string[]): Promise<Array<{ message_id: string; user_id: string; emoji: string }>> {
+    const set = new Set(messageIds);
+    const out: Array<{ message_id: string; user_id: string; emoji: string }> = [];
+    for (const m of this.state.messages) {
+      if (!set.has(m.id)) continue;
+      for (const r of m.reactions || []) for (const uid of r.userIds) out.push({ message_id: m.id, user_id: uid, emoji: r.emoji });
+    }
+    return out;
   }
 
   async loadReactions(): Promise<Array<{ message_id: string; user_id: string; emoji: string }>> {
@@ -1347,7 +1539,6 @@ export class DemoBackend implements ChatBackend {
     m.attachment_url = null;
     this.save();
     this.listeners.forEach((l) => l.onMessageUpdate?.({ ...m, sender_name: this.nameOf(m.sender_id) }));
-    this.listeners.forEach((l) => l.onDirectoryChange());
   }
 
   async toggleReaction(messageId: string, emoji: string): Promise<void> {
@@ -1409,7 +1600,6 @@ export class DemoBackend implements ChatBackend {
       this.state.messages.push(msg);
       this.save();
       this.listeners.forEach((l) => l.onMessage(msg));
-      this.listeners.forEach((l) => l.onDirectoryChange());
     }, 1800 + Math.random() * 1200);
     this.timers.push(t2);
   }
@@ -1486,7 +1676,15 @@ export class DemoBackend implements ChatBackend {
       c.memberIds = c.memberIds.filter((id) => id !== this.state.me.id);
     }
     this.save();
-    this.listeners.forEach((l) => l.onDirectoryChange());
+    this.listeners.forEach((l) => l.onGroupEvent?.());
+  }
+
+  async removeGroupMember(conversationId: string, targetUserId: string): Promise<void> {
+    const c = this.state.conversations.find((x) => x.id === conversationId);
+    if (!c || c.id === 'demo-lobby' || c.ownerId !== this.state.me.id) return;
+    c.memberIds = c.memberIds.filter((id) => id !== targetUserId);
+    this.save();
+    this.listeners.forEach((l) => l.onGroupEvent?.());
   }
 
   subscribe(cb: BackendCallbacks): () => void {

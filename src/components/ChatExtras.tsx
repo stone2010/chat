@@ -148,6 +148,64 @@ export const TextPromptModal: React.FC<{
 };
 
 // ---------------------------------------------------------------------------
+// 确认对话框（替代浏览器原生 window.confirm）
+// ---------------------------------------------------------------------------
+export const ConfirmDialog: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  subtitle?: string;
+  confirmText?: string;
+  cancelText?: string;
+  danger?: boolean;
+  onConfirm: () => Promise<void> | void;
+}> = ({ open, onClose, title, subtitle, confirmText = '确定', cancelText = '取消', danger = false, onConfirm }) => {
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) setBusy(false);
+  }, [open]);
+
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onConfirm();
+      onClose();
+    } catch {
+      // 调用方已 toast 提示；保持弹窗或关闭由 onConfirm 内部决定，这里失败后也关闭以便重试
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal open={open} onClose={onClose} title={title} subtitle={subtitle} maxWidthClass="max-w-sm">
+      <div className="flex justify-end gap-2 pt-1">
+        <button
+          onClick={onClose}
+          disabled={busy}
+          className="h-10 rounded-full px-5 text-[14px] font-medium text-md-secondary hover:bg-md-container"
+        >
+          {cancelText}
+        </button>
+        <button
+          onClick={submit}
+          disabled={busy}
+          autoFocus
+          className={`h-10 rounded-full px-6 text-[14px] font-medium disabled:opacity-60 ${
+            danger ? 'bg-md-error text-white hover:opacity-90' : 'bg-md-primary-bg text-md-on-primary hover:opacity-90'
+          }`}
+        >
+          {busy ? '处理中…' : confirmText}
+        </button>
+      </div>
+    </Modal>
+  );
+};
+
+// ---------------------------------------------------------------------------
 // 个人资料卡（查看资料 / 改备注 / 加好友 / 删好友 / 发消息）
 // ---------------------------------------------------------------------------
 export const ProfileCardModal: React.FC<{
@@ -155,13 +213,14 @@ export const ProfileCardModal: React.FC<{
   onClose: () => void;
   user: UserProfile | null;
   myId: string;
+  myUsername?: string;
   online: boolean;
   isFriend: boolean;
   incomingReqId?: string | null;
   pendingSent?: boolean;
   onOpenDirect: (peerId: string) => void;
   onSetRemark: (peerId: string, remark: string) => Promise<void>;
-  onAddFriend: (peerId: string) => Promise<void>;
+  onAddFriend: (peerId: string, verifyMsg?: string) => Promise<void>;
   onDeleteFriend: (peerId: string) => Promise<void>;
   onAcceptRequest: (reqId: string) => Promise<void>;
   onToast: (msg: string) => void;
@@ -170,6 +229,7 @@ export const ProfileCardModal: React.FC<{
   onClose,
   user,
   myId,
+  myUsername,
   online,
   isFriend,
   incomingReqId,
@@ -183,14 +243,18 @@ export const ProfileCardModal: React.FC<{
 }) => {
   const [editingRemark, setEditingRemark] = useState(false);
   const [remarkDraft, setRemarkDraft] = useState('');
+  const [verifyDraft, setVerifyDraft] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (open) {
       setEditingRemark(false);
       setRemarkDraft(user?.remark || '');
+      setVerifyDraft(`我是${myUsername || ''}`);
+      setConfirmDelete(false);
     }
-  }, [open, user]);
+  }, [open, user, myUsername]);
 
   if (!user) return null;
   const isSelf = user.id === myId;
@@ -280,19 +344,30 @@ export const ProfileCardModal: React.FC<{
             </button>
 
             {!isFriend && !incomingReqId && (
-              <button
-                disabled={busy || pendingSent}
-                onClick={() =>
-                  run(async () => {
-                    await onAddFriend(user.id);
-                    onToast('好友申请已发送');
-                  })
-                }
-                className="flex h-11 w-full items-center justify-center gap-2 rounded-full border border-md-outline text-[14px] font-medium text-md-primary transition hover:bg-md-container disabled:opacity-60"
-              >
-                <Icon name="person_add" size={18} />
-                {pendingSent ? '好友申请已发送，等待验证' : '加为好友'}
-              </button>
+              <div className="space-y-2">
+                {!pendingSent && (
+                  <input
+                    value={verifyDraft}
+                    onChange={(e) => setVerifyDraft(e.target.value)}
+                    maxLength={60}
+                    placeholder="填写验证消息（对方可见）"
+                    aria-label="好友验证消息"
+                    className="h-10 w-full rounded-xl border border-md-outline bg-md-bg px-3.5 text-[13px] text-md-on-surface focus:border-md-primary focus:outline-none"
+                  />
+                )}
+                <button
+                  disabled={busy || pendingSent}
+                  onClick={() =>
+                    run(async () => {
+                      await onAddFriend(user.id, verifyDraft);
+                    })
+                  }
+                  className="flex h-11 w-full items-center justify-center gap-2 rounded-full border border-md-outline text-[14px] font-medium text-md-primary transition hover:bg-md-container disabled:opacity-60"
+                >
+                  <Icon name="person_add" size={18} />
+                  {pendingSent ? '好友申请已发送，等待验证' : '加为好友'}
+                </button>
+              </div>
             )}
 
             {incomingReqId && (
@@ -306,22 +381,38 @@ export const ProfileCardModal: React.FC<{
               </button>
             )}
 
-            {isFriend && (
+            {isFriend && (confirmDelete ? (
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setConfirmDelete(false)}
+                  className="h-11 flex-1 rounded-full border border-md-outline text-[13px] text-md-secondary hover:bg-md-container"
+                >
+                  取消
+                </button>
+                <button
+                  disabled={busy}
+                  onClick={() =>
+                    run(async () => {
+                      await onDeleteFriend(user.id);
+                      onToast('已删除好友（历史聊天记录保留）');
+                      onClose();
+                    })
+                  }
+                  className="h-11 flex-1 rounded-full bg-md-error text-[13px] font-medium text-white disabled:opacity-60"
+                >
+                  确认删除
+                </button>
+              </div>
+            ) : (
               <button
                 disabled={busy}
-                onClick={() =>
-                  run(async () => {
-                    await onDeleteFriend(user.id);
-                    onToast('已删除好友（历史聊天记录保留）');
-                    onClose();
-                  })
-                }
+                onClick={() => setConfirmDelete(true)}
                 className="flex h-11 w-full items-center justify-center gap-2 rounded-full text-[14px] font-medium text-md-error transition hover:bg-md-container"
               >
                 <Icon name="person_remove" size={18} />
                 删除好友
               </button>
-            )}
+            ))}
           </>
         )}
       </div>
@@ -571,17 +662,22 @@ export const ConversationMenu: React.FC<{
   useEffect(() => {
     if (!conv) return;
     const close = () => onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
     window.addEventListener('click', close);
     window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKey);
     };
   }, [conv, onClose]);
 
   if (!conv) return null;
   const left = Math.max(8, Math.min(x, (typeof window !== 'undefined' ? window.innerWidth : 1200) - 220));
-  const top = Math.max(8, Math.min(y, (typeof window !== 'undefined' ? window.innerHeight : 800) - 260));
+  const top = Math.max(8, Math.min(y, (typeof window !== 'undefined' ? window.innerHeight : 800) - 310));
 
   const items: Array<{ action: ConvMenuAction; label: string; icon: IconName; danger?: boolean; show: boolean }> = [
     { action: 'pin', label: conv.pinned ? '取消置顶' : '置顶会话', icon: 'pin', show: true },
@@ -639,17 +735,22 @@ export const MessageMenu: React.FC<{
   useEffect(() => {
     if (!msg) return;
     const close = () => onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
     window.addEventListener('click', close);
     window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKey);
     };
   }, [msg, onClose]);
 
   if (!msg || msg.recalled) return null;
   const left = Math.max(8, Math.min(x, (typeof window !== 'undefined' ? window.innerWidth : 1200) - 240));
-  const top = Math.max(8, Math.min(y, (typeof window !== 'undefined' ? window.innerHeight : 800) - 250));
+  const top = Math.max(8, Math.min(y, (typeof window !== 'undefined' ? window.innerHeight : 800) - 270));
   const mine = msg.sender_id === myId;
   const canRecall = mine && Date.now() - new Date(msg.created_at).getTime() <= 2 * 60 * 1000;
 
@@ -809,7 +910,7 @@ export const MessageBody: React.FC<{
   }
   return (
     <div
-      className={`rounded-2xl px-4 py-2.5 text-[14px] leading-[1.6] break-words whitespace-pre-wrap ${
+      className={`max-w-full rounded-2xl px-4 py-2.5 text-[14px] leading-[1.6] break-words [overflow-wrap:anywhere] whitespace-pre-wrap ${
         mine
           ? 'rounded-tr-[6px] bg-md-bubble-mine text-md-bubble-mine-text'
           : 'rounded-tl-[6px] bg-md-bubble-other text-md-on-surface'
@@ -870,6 +971,7 @@ export const GroupDetailPanel: React.FC<{
   onEditAnnouncement: () => void;
   onInvite: () => void;
   onLeave: () => void;
+  onRemoveMember?: (userId: string) => void;
 }> = ({
   conv,
   members,
@@ -881,6 +983,7 @@ export const GroupDetailPanel: React.FC<{
   onEditAnnouncement,
   onInvite,
   onLeave,
+  onRemoveMember,
 }) => {
   const isOwner = conv.ownerId === myId;
   const isLobby = conv.id === '10000000-0000-0000-0000-000000000001' || conv.id === 'demo-lobby';
@@ -958,6 +1061,16 @@ export const GroupDetailPanel: React.FC<{
                     </div>
                   </div>
                 </button>
+                {isOwner && !isLobby && !meRow && m.id !== conv.ownerId && onRemoveMember && (
+                  <button
+                    onClick={() => onRemoveMember(m.id)}
+                    title="移出群聊"
+                    aria-label={`移出 ${profileLabel(m)}`}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-error-container/40 hover:text-md-error"
+                  >
+                    <Icon name="person_remove" size={16} />
+                  </button>
+                )}
                 {!meRow && (
                   <button
                     onClick={() => onOpenMember(m.id)}

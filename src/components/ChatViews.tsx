@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ConversationItem, MessageItem, UserProfile } from '../lib/types';
 import { formatMessagePreview } from '../lib/types';
 import type { ChatBackend } from '../lib/chatApi';
@@ -53,14 +53,6 @@ function shouldShowTimeSeparator(prev: MessageItem | undefined, cur: MessageItem
   return new Date(cur.created_at).getTime() - new Date(prev.created_at).getTime() > 5 * 60 * 1000;
 }
 
-function jumpToMsg(id: string) {
-  const el = document.getElementById(`msg-${id}`);
-  if (el) {
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    el.classList.add('ring-2', 'ring-md-primary', 'rounded-2xl');
-    window.setTimeout(() => el.classList.remove('ring-2', 'ring-md-primary', 'rounded-2xl'), 1600);
-  }
-}
 
 interface ConversationsPaneProps {
   conversations: ConversationItem[];
@@ -495,6 +487,11 @@ interface ChatRoomPaneProps extends SharedChatActionProps {
   isDesktop?: boolean;
   onSelectLobby?: () => void;
   onOpenContacts?: () => void;
+  hasMoreBefore?: boolean;
+  onLoadOlder?: () => Promise<number>;
+  scrollTarget?: { id: string; nonce: number } | null;
+  onClearScrollTarget?: () => void;
+  onJumpToMessage?: (msgId: string, convId?: string) => void;
 }
 
 export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
@@ -516,12 +513,19 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
   onToast,
   onOpenGroupDetail,
   onOpenUserProfile,
+  hasMoreBefore,
+  onLoadOlder,
+  scrollTarget,
+  onClearScrollTarget,
+  onJumpToMessage,
 }) => {
   const [draftMap, setDraftMap] = useState<Record<string, string>>({});
   const draftKey = conversation?.id || '';
-  const draft = draftKey ? (draftKey in draftMap ? draftMap[draftKey] : (localStorage.getItem(`chat_draft_v1:${draftKey}`) || '')) : '';
+  const draft = draftKey ? (draftKey in draftMap ? draftMap[draftKey] : (localStorage.getItem(`chat_draft_v1:${myId}:${draftKey}`) || '')) : '';
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [newMsgHint, setNewMsgHint] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -535,11 +539,67 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pressTimerRef = useRef<number | undefined>(undefined);
   const startPtRef = useRef({ x: 0, y: 0 });
+  const nearBottomRef = useRef(true);
+  const lastScrollConvRef = useRef<string | null>(null);
+  const lastMsgIdRef = useRef<string | null>(null);
+  const prependAnchorRef = useRef<{ height: number; top: number } | null>(null);
+  const activeConvId = conversation?.id || null;
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (prependAnchorRef.current) {
+      const { height, top } = prependAnchorRef.current;
+      prependAnchorRef.current = null;
+      lastMsgIdRef.current = messages[messages.length - 1]?.id || null;
+      el.scrollTop = top + Math.max(0, el.scrollHeight - height);
+      return;
+    }
+    if (lastScrollConvRef.current !== activeConvId) {
+      lastScrollConvRef.current = activeConvId;
+      lastMsgIdRef.current = messages[messages.length - 1]?.id || null;
+      nearBottomRef.current = true;
+      setNewMsgHint(false);
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    const last = messages[messages.length - 1];
+    const isNewTail = !!last && last.id !== lastMsgIdRef.current;
+    lastMsgIdRef.current = last?.id || null;
+    if (nearBottomRef.current || (last && last.sender_id === myId && isNewTail)) {
+      el.scrollTop = el.scrollHeight;
+      nearBottomRef.current = true;
+      setNewMsgHint(false);
+    } else if (isNewTail) {
+      setNewMsgHint(true);
+    }
+  }, [messages, activeConvId, myId]);
 
   useEffect(() => {
+    if (!scrollTarget) return;
+    const el = document.getElementById(`msg-${scrollTarget.id}`);
+    if (!el) return;
+    nearBottomRef.current = false;
+    el.scrollIntoView({ behavior: 'auto', block: 'center' });
+    el.classList.add('ring-2', 'ring-md-primary', 'rounded-2xl');
+    window.setTimeout(() => el.classList.remove('ring-2', 'ring-md-primary', 'rounded-2xl'), 2000);
+    onClearScrollTarget?.();
+  }, [scrollTarget, messages, onClearScrollTarget]);
+
+  const handleLoadOlderClick = async () => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, conversation?.id]);
+    if (!el || !onLoadOlder || loadingOlder) return;
+    prependAnchorRef.current = { height: el.scrollHeight, top: el.scrollTop };
+    setLoadingOlder(true);
+    try {
+      const n = await onLoadOlder();
+      if (n === 0) prependAnchorRef.current = null;
+    } catch {
+      prependAnchorRef.current = null;
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
 
   useEffect(() => {
     setEmojiOpen(false);
@@ -589,7 +649,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
   }
 
   const doSend = async () => {
-    const text = draft.trim();
+    const text = draft;
     if (!text) return;
     setDraftMap((m) => ({ ...m, [draftKey]: '' }));
     onDraftChange(conversation.id, '');
@@ -734,8 +794,30 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
         )}
       </div>
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto bg-md-surface">
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+      <div
+        ref={scrollRef}
+        onScroll={() => {
+          const el = scrollRef.current;
+          if (!el) return;
+          const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+          nearBottomRef.current = near;
+          if (near) setNewMsgHint(false);
+        }}
+        className="h-full w-full overflow-y-auto overflow-x-hidden bg-md-surface"
+      >
         <div className="mx-auto w-full max-w-[840px] px-4 py-5 sm:px-8">
+          {hasMoreBefore && !searchQuery.trim() && onLoadOlder && (
+            <div className="mb-4 text-center">
+              <button
+                onClick={handleLoadOlderClick}
+                disabled={loadingOlder}
+                className="h-8 rounded-full bg-md-container px-4 text-[12px] font-medium text-md-primary disabled:opacity-60"
+              >
+                {loadingOlder ? '正在加载…' : '加载更早的消息'}
+              </button>
+            </div>
+          )}
           {visibleMessages.length === 0 ? (
             <div className="py-20 text-center text-[13px] text-md-tertiary">
               {searchQuery ? '没有匹配的消息' : '还没有消息，打个招呼吧'}
@@ -779,7 +861,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
                         )}
                       </div>
                     )}
-                    <div className={`flex max-w-[78%] flex-col sm:max-w-[68%] ${mine ? 'items-end' : 'items-start'}`}>
+                    <div className={`flex min-w-0 max-w-[78%] flex-col sm:max-w-[68%] ${mine ? 'items-end' : 'items-start'}`}>
                       {!mine && conversation.type === 'group' && groupFirst && (
                         <button
                           onClick={() => onOpenUserProfile?.({ id: m.sender_id, username: m.sender_username || m.sender_name, avatar_url: m.sender_avatar_url })}
@@ -788,7 +870,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
                           {m.sender_name || ''}
                         </button>
                       )}
-                      <div className={`group flex items-center gap-1 ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
+                      <div className={`group flex max-w-full min-w-0 items-center gap-1 ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
                         <div
                           onContextMenu={(e) => {
                             e.preventDefault();
@@ -808,9 +890,9 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
                           }}
                           onPointerUp={() => window.clearTimeout(pressTimerRef.current)}
                           onPointerCancel={() => window.clearTimeout(pressTimerRef.current)}
-                          className="cursor-default select-text"
+                          className="max-w-full min-w-0 cursor-default select-text"
                         >
-                          <MessageBody msg={m} mine={mine} onOpenImage={onOpenImage} onJumpTo={jumpToMsg} />
+                          <MessageBody msg={m} mine={mine} onOpenImage={onOpenImage} onJumpTo={(id) => (onJumpToMessage ? onJumpToMessage(id) : undefined)} />
                         </div>
                         <button
                           onClick={(e) => {
@@ -838,6 +920,19 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
             })
           )}
         </div>
+      </div>
+      {newMsgHint && (
+        <button
+          onClick={() => {
+            nearBottomRef.current = true;
+            setNewMsgHint(false);
+            if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+          }}
+          className="absolute bottom-3 left-1/2 z-20 -translate-x-1/2 rounded-full bg-md-primary-bg px-4 py-1.5 text-[12px] font-medium text-md-on-primary shadow-lg"
+        >
+          ↓ 有新消息，回到底部
+        </button>
+      )}
       </div>
 
       <div className="relative shrink-0 bg-md-surface px-3 pt-1 pb-3 sm:px-6 sm:pb-4 pb-safe">
@@ -925,9 +1020,13 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
                 for (const item of items) {
                   if (item.type.startsWith('image/')) {
                     const f = item.getAsFile();
-                    if (f && onSendFile) {
+                    if (f && onSendFile && !uploading) {
                       e.preventDefault();
-                      onSendFile(f, 'image').catch(() => undefined);
+                      setUploading(true);
+                      onSendFile(f, 'image', replyTarget?.id || null)
+                        .then(() => setReplyTarget(null))
+                        .catch(() => undefined)
+                        .finally(() => setUploading(false));
                     }
                     return;
                   }
@@ -946,7 +1045,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
             <button
               type="button"
               onClick={doSend}
-              disabled={!draft.trim() || sending}
+              disabled={!draft.trim()}
               aria-label="发送"
               title="发送"
               className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition ${
@@ -1025,12 +1124,17 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
   }, [profile]);
 
   const saveProfile = async () => {
-    if (!username.trim()) return;
+    if (!username.trim()) {
+      onToast?.('昵称不能为空');
+      return;
+    }
     setSaving(true);
     try {
-      const updated = await backend.updateMyProfile({ username: username.trim(), bio: bio.trim() });
+      const updated = await backend.updateMyProfile({ username: username.trim().slice(0, 24), bio: bio.trim().slice(0, 120) });
       onProfileUpdated(updated);
       setEditing(false);
+    } catch (err: any) {
+      onToast?.(err?.message || '保存资料失败');
     } finally {
       setSaving(false);
     }
@@ -1093,6 +1197,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
                 <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">昵称</label>
                 <input
                   value={username}
+                  maxLength={24}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="昵称"
                   className="h-11 w-full rounded-xl border border-md-outline bg-md-surface px-3.5 text-[15px] text-md-on-surface focus:border-md-primary focus:ring-2 focus:ring-md-primary/20"
@@ -1198,7 +1303,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
               className="flex w-full items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
             >
               <span className="text-[15px] font-medium text-md-on-surface">关于</span>
-              <span className="text-[13px] text-md-secondary">v1.3.0</span>
+              <span className="text-[13px] text-md-secondary">v1.3.1</span>
             </a>
           </div>
         </details>

@@ -26,6 +26,7 @@ import {
   ChangePasswordModal,
   ConversationMenu,
   FriendRequestsModal,
+  ConfirmDialog,
   GroupDetailPanel,
   GroupMembersPickerModal,
   ImageLightbox,
@@ -52,14 +53,15 @@ function useIsDesktop(breakpoint = 960): boolean {
 type Screen = 'loading' | 'onboarding' | 'setup' | 'auth' | 'main';
 const DRAFT_PREFIX = 'chat_draft_v1:';
 
-function readAllDrafts(): Record<string, string> {
+function readDraftsForUser(uid: string): Record<string, string> {
   const out: Record<string, string> = {};
+  const prefix = `${DRAFT_PREFIX}${uid}:`;
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && k.startsWith(DRAFT_PREFIX)) {
+      if (k && k.startsWith(prefix)) {
         const v = localStorage.getItem(k);
-        if (v) out[k.slice(DRAFT_PREFIX.length)] = v;
+        if (v) out[k.slice(prefix.length)] = v;
       }
     }
   } catch {
@@ -91,13 +93,24 @@ export function App() {
   const [onlineIds, setOnlineIds] = useState<Set<string>>(new Set());
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageItem[]>([]);
+  const [hasMoreBefore, setHasMoreBefore] = useState(false);
+  const [scrollTarget, setScrollTarget] = useState<{ id: string; nonce: number } | null>(null);
+  const [realtimeOk, setRealtimeOk] = useState(true);
   const [tab, setTab] = useState<TabKey>('chats');
   const [toast, setToast] = useState<string | null>(null);
   const desktopLayout = useIsDesktop(960);
 
-  // 草稿（本地持久化）
-  const draftsRef = useRef<Record<string, string>>(readAllDrafts());
-  const [drafts, setDrafts] = useState<Record<string, string>>(draftsRef.current);
+  const [confirmCfg, setConfirmCfg] = useState<{
+    title: string;
+    subtitle?: string;
+    confirmText?: string;
+    danger?: boolean;
+    action: () => Promise<void>;
+  } | null>(null);
+
+  // 草稿（按用户 uid 隔离本地持久化）
+  const draftsRef = useRef<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const draftDebounceRef = useRef<number | undefined>(undefined);
 
   // 统一弹窗状态
@@ -116,6 +129,8 @@ export function App() {
   });
 
   const backendRef = useRef<ChatBackend | null>(null);
+  const messagesRef = useRef<MessageItem[]>([]);
+  messagesRef.current = messages;
   const activeConvRef = useRef<string | null>(null);
   const myProfileRef = useRef<UserProfile | null>(null);
   const convsRef = useRef<ConversationItem[]>([]);
@@ -200,11 +215,11 @@ export function App() {
     }
   }, [applyLocalReadFloor]);
 
-  const refreshProfiles = useCallback(async () => {
+  const refreshProfiles = useCallback(async (force = false) => {
     const b = backendRef.current;
     if (!b) return;
     try {
-      const list = await b.listProfiles();
+      const list = await b.listProfiles(force);
       setProfiles(list);
     } catch (e) {
       console.warn('refreshProfiles', e);
@@ -245,16 +260,50 @@ export function App() {
           }
           return Array.from(map.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
         });
+        setHasMoreBefore(msgs.length >= 60);
       }
       if (mark) {
         const maxMsgMs = msgs.reduce((acc, m) => Math.max(acc, new Date(m.created_at).getTime()), 0);
         markReadLocally(convId, maxMsgMs + 1);
-        await b.markRead(convId);
+        b.markRead(convId).catch(() => undefined);
       }
     } catch (e) {
       console.warn('loadActiveMessages', e);
     }
   }, [markReadLocally]);
+
+  // 增量补拉：只拉取本地最后一条之后的新消息（空闲时返回空数组，仅百字节级流量）
+  const syncIncremental = useCallback(async (convId: string, mark = true) => {
+    const b = backendRef.current;
+    if (!b || activeConvRef.current !== convId) return;
+    const mine = messagesRef.current.filter((m) => m.conversation_id === convId);
+    if (mine.length === 0 || !b.loadMessagesAfter) {
+      await loadActiveMessages(convId, mark);
+      return;
+    }
+    const lastIso = mine.reduce((acc, m) => (m.created_at > acc ? m.created_at : acc), mine[0].created_at);
+    try {
+      const fresh = await b.loadMessagesAfter(convId, lastIso);
+      if (fresh.length > 0) {
+        setMessages((prev) => {
+          const map = new Map<string, MessageItem>();
+          for (const m of prev) if (m.conversation_id === convId) map.set(m.id, m);
+          for (const m of fresh) map.set(m.id, m);
+          return Array.from(map.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
+        });
+      }
+      if (mark && !document.hidden) {
+        const maxMsgMs = Math.max(
+          new Date(lastIso).getTime(),
+          fresh.reduce((acc, m) => Math.max(acc, new Date(m.created_at).getTime()), 0),
+        );
+        markReadLocally(convId, maxMsgMs + 1);
+        b.markRead(convId).catch(() => undefined);
+      }
+    } catch (e) {
+      console.warn('syncIncremental', e);
+    }
+  }, [loadActiveMessages, markReadLocally]);
 
   const scheduleConversationsRefresh = useCallback(() => {
     window.clearTimeout(convRefreshTimerRef.current);
@@ -277,14 +326,23 @@ export function App() {
 
   const setupBackendSession = useCallback(async (b: ChatBackend) => {
     localReadAtRef.current.clear();
+    convLoadSeqRef.current += 1;
+    activeConvRef.current = null;
+    setActiveConvId(null);
+    setMessages([]);
+    setHasMoreBefore(false);
+    setConversations([]);
     backendRef.current = b;
     setBackend(b);
     const profile = await b.getMyProfile();
     setMyProfile(profile);
+    const userDrafts = readDraftsForUser(profile?.id || b.getCurrentUserId() || 'anon');
+    draftsRef.current = userDrafts;
+    setDrafts(userDrafts);
     setScreen('main');
     screenRef.current = 'main';
     await b.ensureLobbyJoined?.();
-    await Promise.all([refreshConversations(), refreshProfiles(), refreshFriends()]);
+    await Promise.all([refreshConversations(), refreshProfiles(true), refreshFriends()]);
   }, [refreshConversations, refreshProfiles, refreshFriends]);
 
   const runInit = useCallback(async () => {
@@ -330,15 +388,30 @@ export function App() {
   // Realtime subscription when main screen active
   useEffect(() => {
     if (screen !== 'main' || !backend) return;
+    // 已读上报节流（每会话 2 秒最多一次，合并突发连发），减少 RPC 写放大与成员表 Realtime 广播
+    let lastMarkReadRpc = 0;
+    let markReadTrailing: number | undefined;
+    const throttledMarkRead = (convId: string) => {
+      const now = Date.now();
+      if (now - lastMarkReadRpc >= 2000) {
+        lastMarkReadRpc = now;
+        backend.markRead(convId).catch(() => undefined);
+      } else if (markReadTrailing === undefined) {
+        markReadTrailing = window.setTimeout(() => {
+          markReadTrailing = undefined;
+          lastMarkReadRpc = Date.now();
+          backend.markRead(convId).catch(() => undefined);
+        }, Math.max(200, 2050 - (now - lastMarkReadRpc)));
+      }
+    };
     const unsubscribe = backend.subscribe({
       onMessage: (msg) => {
         const myId = backend.getCurrentUserId();
         if (msg.conversation_id === activeConvRef.current) {
           setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg].sort((a, b) => a.created_at.localeCompare(b.created_at))));
-          if (!document.hidden) {
+          if (!document.hidden && msg.sender_id !== myId) {
             markReadLocally(msg.conversation_id, msg.created_at ? new Date(msg.created_at).getTime() + 1 : 0);
-            // 后台标记已读即可，列表刷新统一走下方 200ms 防抖，避免每条消息触发两次列表同步
-            backend.markRead(msg.conversation_id).catch(() => undefined);
+            throttledMarkRead(msg.conversation_id);
           }
         }
         const conv = convsRef.current.find((c) => c.id === msg.conversation_id);
@@ -361,12 +434,32 @@ export function App() {
           const cid = activeConvRef.current;
           const b = backendRef.current;
           if (!cid || !b) return;
-          b.loadMessages(cid).then((fresh) => {
-            if (activeConvRef.current !== cid) return;
-            const rMap = new Map(fresh.map((m) => [m.id, m.reactions || []]));
-            setMessages((prev) => prev.map((m) => ({ ...m, reactions: rMap.get(m.id) || [] })));
-          }).catch(() => undefined);
-        }, 120);
+          const ids = messagesRef.current.filter((m) => m.conversation_id === cid).map((m) => m.id);
+          if (ids.length === 0) return;
+          if (b.loadReactionsByIds) {
+            b.loadReactionsByIds(ids).then((rows) => {
+              if (activeConvRef.current !== cid) return;
+              const grouped = new Map<string, Array<{ emoji: string; userIds: string[] }>>();
+              for (const r of rows) {
+                const arr = grouped.get(r.message_id) || [];
+                let item = arr.find((x) => x.emoji === r.emoji);
+                if (!item) {
+                  item = { emoji: r.emoji, userIds: [] };
+                  arr.push(item);
+                }
+                if (!item.userIds.includes(r.user_id)) item.userIds.push(r.user_id);
+                grouped.set(r.message_id, arr);
+              }
+              setMessages((prev) => prev.map((m) => (grouped.has(m.id) ? { ...m, reactions: grouped.get(m.id) } : m)));
+            }).catch(() => undefined);
+          } else {
+            b.loadMessages(cid).then((fresh) => {
+              if (activeConvRef.current !== cid) return;
+              const rMap = new Map(fresh.map((m) => [m.id, m.reactions || []]));
+              setMessages((prev) => prev.map((m) => ({ ...m, reactions: rMap.get(m.id) || [] })));
+            }).catch(() => undefined);
+          }
+        }, 200);
       },
       onFriendEvent: () => {
         refreshFriends();
@@ -374,43 +467,59 @@ export function App() {
       onGroupEvent: () => {
         scheduleConversationsRefresh();
         const cid = activeConvRef.current;
-        if (cid) {
+        if (cid && convsRef.current.find((c) => c.id === cid)?.type === 'group') {
           backend.listConversationMembers?.(cid).then((m) => setActiveConvMembers(m)).catch(() => undefined);
         }
       },
       onDirectoryChange: () => {
-        // 仅资料表/昵称头像/备注等目录信息变更时刷新联系人资料（低频事件，不与普通消息混用）
+        // 资料变更时 chatApi 已刷新内部缓存，这里直接读缓存（不重复拉全表）
         window.clearTimeout(dirRefreshTimerRef.current);
         dirRefreshTimerRef.current = window.setTimeout(() => {
-          refreshProfiles();
+          refreshProfiles(false);
           scheduleConversationsRefresh();
         }, 300);
       },
       onPresenceChange: (ids) => setOnlineIds(ids),
+      onRealtimeStatus: (ok) => setRealtimeOk(ok),
       onSubscribed: () => {
         // WebSocket 订阅就绪后补拉一次当前会话，覆盖订阅握手期间漏掉的消息
         const cid = activeConvRef.current;
-        if (cid) loadActiveMessages(cid, false);
+        if (cid) syncIncremental(cid, true);
         refreshConversations();
       },
     });
-    return unsubscribe;
-  }, [screen, backend, refreshConversations, scheduleConversationsRefresh, markReadLocally, refreshFriends, loadActiveMessages, refreshProfiles]);
+    return () => {
+      if (markReadTrailing !== undefined) window.clearTimeout(markReadTrailing);
+      unsubscribe();
+    };
+  }, [screen, backend, refreshConversations, scheduleConversationsRefresh, markReadLocally, refreshFriends, loadActiveMessages, refreshProfiles, syncIncremental]);
 
-  // 兜底轮询与回前台补拉：即使 Realtime 偶发断线或事件丢失，也能自动补齐
+  // 网络在线状态提示
+  useEffect(() => {
+    const onOnline = () => setRealtimeOk(true);
+    const onOffline = () => setRealtimeOk(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  // 兜底轮询与回前台补拉：增量拉取，空闲几乎零流量；页面隐藏时暂停
   const pollBusyRef = useRef(false);
   useEffect(() => {
     if (screen !== 'main' || !activeConvId) return;
     const sync = async () => {
-      if (pollBusyRef.current || activeConvRef.current !== activeConvId) return;
+      if (pollBusyRef.current || activeConvRef.current !== activeConvId || document.hidden) return;
       pollBusyRef.current = true;
       try {
-        await loadActiveMessages(activeConvId, false);
+        await syncIncremental(activeConvId, true);
       } finally {
         pollBusyRef.current = false;
       }
     };
-    const timer = window.setInterval(sync, 6000);
+    const timer = window.setInterval(sync, 10000);
     const onVis = () => {
       if (!document.hidden) sync();
     };
@@ -419,9 +528,10 @@ export function App() {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [screen, activeConvId, loadActiveMessages]);
+  }, [screen, activeConvId, syncIncremental]);
 
   // Active conversation members (used by group panel, profile cards, invite modal)
+  const activeConvType = conversations.find((c) => c.id === activeConvId)?.type;
   useEffect(() => {
     if (!backend || !activeConvId) {
       setActiveConvMembers([]);
@@ -434,12 +544,12 @@ export function App() {
       }).catch(() => undefined);
     };
     load();
-    const t = window.setInterval(load, 15000);
+    const t = activeConvType === 'group' ? window.setInterval(load, 20000) : undefined;
     return () => {
       cancelled = true;
-      window.clearInterval(t);
+      if (t !== undefined) window.clearInterval(t);
     };
-  }, [activeConvId, backend]);
+  }, [activeConvId, backend, activeConvType]);
 
   // Resume / focus / online handlers
   useEffect(() => {
@@ -450,8 +560,7 @@ export function App() {
       await refreshConversations();
       const cid = activeConvRef.current;
       if (cid && !document.hidden) {
-        await loadActiveMessages(cid, true);
-        await refreshConversations();
+        await syncIncremental(cid, true);
       }
     };
     const onVis = () => {
@@ -469,7 +578,7 @@ export function App() {
       window.removeEventListener('online', syncNow);
       window.clearInterval(interval);
     };
-  }, [screen, refreshConversations, loadActiveMessages]);
+  }, [screen, refreshConversations, syncIncremental]);
 
   // Notification taps
   useEffect(() => {
@@ -504,9 +613,11 @@ export function App() {
 
   const handleDraftSave = useCallback((convId: string, text: string) => {
     draftsRef.current[convId] = text;
+    const uid = backendRef.current?.getCurrentUserId() || myProfileRef.current?.id || 'anon';
     try {
-      if (text) localStorage.setItem(`${DRAFT_PREFIX}${convId}`, text);
-      else localStorage.removeItem(`${DRAFT_PREFIX}${convId}`);
+      const key = `${DRAFT_PREFIX}${uid}:${convId}`;
+      if (text) localStorage.setItem(key, text);
+      else localStorage.removeItem(key);
     } catch {
       // ignore
     }
@@ -522,10 +633,100 @@ export function App() {
     setTab('chats');
     markReadLocally(id);
     setMessages([]);
+    setHasMoreBefore(false);
     if (!backend) return;
     await loadActiveMessages(id, true);
     await refreshConversations();
   };
+
+  const handleLoadOlder = useCallback(async (): Promise<number> => {
+    const b = backendRef.current;
+    const cid = activeConvRef.current;
+    if (!b || !cid || !b.loadMessagesBefore) return 0;
+    const list = messagesRef.current.filter((m) => m.conversation_id === cid);
+    if (list.length === 0) return 0;
+    const earliest = list.reduce((acc, m) => (m.created_at < acc ? m.created_at : acc), list[0].created_at);
+    try {
+      const older = await b.loadMessagesBefore(cid, earliest, 60);
+      if (older.length === 0) {
+        setHasMoreBefore(false);
+        return 0;
+      }
+      setMessages((prev) => {
+        const map = new Map<string, MessageItem>();
+        for (const m of prev) if (m.conversation_id === cid) map.set(m.id, m);
+        for (const m of older) if (!map.has(m.id)) map.set(m.id, m);
+        return Array.from(map.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
+      });
+      if (older.length < 60) setHasMoreBefore(false);
+      return older.length;
+    } catch (e: any) {
+      showToast(e?.message || '加载更早消息失败');
+      return 0;
+    }
+  }, [showToast]);
+
+  const handleJumpToMessage = useCallback(async (targetId: string, convId?: string) => {
+    const b = backendRef.current;
+    if (!b) return;
+    const targetConv = convId || activeConvRef.current;
+    if (!targetConv) return;
+    const switching = targetConv !== activeConvRef.current;
+    if (switching) {
+      activeConvRef.current = targetConv;
+      setActiveConvId(targetConv);
+      setTab('chats');
+      setMessages([]);
+      markReadLocally(targetConv);
+    }
+    const alreadyLoaded = !switching && messagesRef.current.some((m) => m.id === targetId);
+    if (!alreadyLoaded) {
+      try {
+        if (b.loadMessagesAround) {
+          const around = await b.loadMessagesAround(targetConv, targetId);
+          if (!around.some((m) => m.id === targetId)) {
+            showToast('原消息不存在、已被清除或不可见');
+            return;
+          }
+          setMessages((prev) => {
+            const map = new Map<string, MessageItem>();
+            for (const m of prev) if (m.conversation_id === targetConv) map.set(m.id, m);
+            for (const m of around) map.set(m.id, m);
+            return Array.from(map.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
+          });
+          setHasMoreBefore(true);
+        } else {
+          await loadActiveMessages(targetConv, true);
+        }
+      } catch (e: any) {
+        showToast(e?.message || '定位原消息失败');
+        return;
+      }
+    }
+    markReadLocally(targetConv);
+    b.markRead(targetConv).catch(() => undefined);
+    refreshConversations();
+    setScrollTarget({ id: targetId, nonce: Date.now() });
+  }, [loadActiveMessages, markReadLocally, refreshConversations, showToast]);
+
+  const handleRemoveMember = useCallback((userId: string) => {
+    const cid = activeConvRef.current;
+    if (!backendRef.current || !cid || !backendRef.current.removeGroupMember) return;
+    const target = activeConvMembers.find((m) => m.id === userId);
+    setConfirmCfg({
+      title: '将该成员移出群聊？',
+      subtitle: target ? `${target.remark || target.username} 将退出本群，无法再查看群内消息。` : undefined,
+      confirmText: '移出群聊',
+      danger: true,
+      action: async () => {
+        await backendRef.current!.removeGroupMember!(cid, userId);
+        const members = (await backendRef.current!.listConversationMembers?.(cid)) || [];
+        setActiveConvMembers(members);
+        await refreshConversations();
+        showToast('已移出群聊');
+      },
+    });
+  }, [activeConvMembers, refreshConversations, showToast]);
 
   const handleSend = async (content: string, replyToId?: string | null) => {
     if (!backend || !activeConvId) return;
@@ -656,18 +857,26 @@ export function App() {
         });
         return;
       } else if (action === 'delete') {
-        if (!window.confirm('确定删除该会话吗？\n\n只会从你的列表中移除，不会删除对方的聊天记录；对方再发新消息时会话会重新出现。')) return;
-        // 乐观移除：立即从本地列表隐藏该会话，并使所有在途的旧会话列表请求失效
-        convLoadSeqRef.current += 1;
-        setConversations((prev) => prev.filter((c) => c.id !== conv.id));
-        await backend.updateConversationSettings(conv.id, { clearedAt: new Date().toISOString() });
-        if (activeConvId === conv.id) {
-          activeConvRef.current = null;
-          setActiveConvId(null);
-          setMessages([]);
-          if (!desktopLayout) setTab('chats');
-        }
-        showToast('已删除会话');
+        setConfirmCfg({
+          title: '删除该会话？',
+          subtitle: '只会从你的列表中移除，不会删除对方的聊天记录；对方再发新消息时会话会重新出现。',
+          confirmText: '删除会话',
+          danger: true,
+          action: async () => {
+            convLoadSeqRef.current += 1;
+            setConversations((prev) => prev.filter((c) => c.id !== conv.id));
+            await backend.updateConversationSettings(conv.id, { clearedAt: new Date().toISOString() });
+            if (activeConvRef.current === conv.id) {
+              activeConvRef.current = null;
+              setActiveConvId(null);
+              setMessages([]);
+              setHasMoreBefore(false);
+              if (!desktopLayout) setTab('chats');
+            }
+            showToast('已删除会话');
+          },
+        });
+        return;
       }
       await refreshConversations();
     } catch (e: any) {
@@ -675,13 +884,44 @@ export function App() {
     }
   };
 
+  const requestLeaveGroup = useCallback((convId: string) => {
+    const target = convsRef.current.find((c) => c.id === convId);
+    const isOwner = target?.ownerId === myProfileRef.current?.id;
+    setConfirmCfg({
+      title: isOwner ? '确定解散该群聊吗？' : '确定退出该群聊吗？',
+      subtitle: isOwner ? '群内所有成员和消息都会被移除。' : '退出后将不再接收该群的新消息。',
+      confirmText: isOwner ? '解散群聊' : '退出群聊',
+      danger: true,
+      action: async () => {
+        if (!backendRef.current) return;
+        await backendRef.current.leaveGroup(convId);
+        setGroupDetailOpen(false);
+        if (activeConvRef.current === convId) {
+          activeConvRef.current = null;
+          setActiveConvId(null);
+          setMessages([]);
+          setHasMoreBefore(false);
+        }
+        await refreshConversations();
+        showToast(isOwner ? '群聊已解散' : '已退出群聊');
+      },
+    });
+  }, [refreshConversations, showToast]);
+
   const handleSignOut = async () => {
     if (!backend) return;
-    await backend.signOut();
+    // 先给退出请求最多 3 秒，随后无条件切回登录页，避免注销接口慢导致界面卡死
+    await Promise.race([backend.signOut(), new Promise((r) => setTimeout(r, 3000))]);
     localReadAtRef.current.clear();
+    activeConvRef.current = null;
+    convLoadSeqRef.current += 1;
+    draftsRef.current = {};
+    setDrafts({});
+    setHasMoreBefore(false);
     setConversations([]);
     setMessages([]);
     setActiveConvId(null);
+    setProfiles([]);
     setMyProfile(null);
     setFriendData({ incoming: [], outgoing: [], friendIds: [] });
     setProfileCardUser(null);
@@ -697,6 +937,23 @@ export function App() {
     localStorage.removeItem(ONBOARDING_KEY);
     setScreen('onboarding');
   };
+
+  const searchMessagesCb = useCallback((q: string) => {
+    const b = backendRef.current;
+    return b ? b.searchMessages(q) : Promise.resolve([]);
+  }, []);
+  const clearScrollTarget = useCallback(() => setScrollTarget(null), []);
+  const jumpToMessageProp = useCallback((msgId: string, convId?: string) => {
+    handleJumpToMessage(msgId, convId).catch((e) => showToast(e?.message || '定位失败'));
+  }, [handleJumpToMessage, showToast]);
+
+  const totalUnread = useMemo(
+    () => conversations.reduce((acc, c) => acc + (c.muted ? 0 : c.unreadCount), 0),
+    [conversations],
+  );
+  useEffect(() => {
+    document.title = totalUnread > 0 ? `(${totalUnread > 99 ? '99+' : totalUnread}) Chat` : 'Chat';
+  }, [totalUnread]);
 
   // Desktop auto-open lobby / most relevant conversation
   useEffect(() => {
@@ -797,7 +1054,6 @@ export function App() {
     );
   }
 
-  const totalUnread = conversations.reduce((acc, c) => acc + c.unreadCount, 0);
   const pendingFriendCount = friendData.incoming.filter((r) => r.status === 'pending').length;
   const isDesktop = desktopLayout;
   const lobbyConv = displayedConversations.find((c) => c.type === 'group') || displayedConversations[0];
@@ -873,9 +1129,11 @@ export function App() {
           await refreshProfiles();
           await refreshConversations();
         }}
-        onAddFriend={async (pid) => {
-          await backend.sendFriendRequest(pid, `我是${myProfile.username}`);
+        myUsername={myProfile.username}
+        onAddFriend={async (pid, verifyMsg) => {
+          await backend.sendFriendRequest(pid, verifyMsg?.trim() || `我是${myProfile.username}`);
           await refreshFriends();
+          showToast('好友申请已发送');
         }}
         onDeleteFriend={async (pid) => {
           await backend.deleteFriend(pid);
@@ -974,6 +1232,18 @@ export function App() {
 
       <ImageLightbox url={lightbox?.url || null} name={lightbox?.name} onClose={() => setLightbox(null)} />
 
+      <ConfirmDialog
+        open={!!confirmCfg}
+        onClose={() => setConfirmCfg(null)}
+        title={confirmCfg?.title || ''}
+        subtitle={confirmCfg?.subtitle}
+        confirmText={confirmCfg?.confirmText}
+        danger={confirmCfg?.danger}
+        onConfirm={async () => {
+          if (confirmCfg) await confirmCfg.action();
+        }}
+      />
+
       <ConversationMenu
         x={convMenu?.x || 0}
         y={convMenu?.y || 0}
@@ -990,6 +1260,7 @@ export function App() {
             members={activeConvMembers}
             onlineIds={onlineIds}
             myId={myId}
+            onRemoveMember={handleRemoveMember}
             onOpenMember={(uid) => {
               setGroupDetailOpen(false);
               handleOpenDirect(uid);
@@ -1018,21 +1289,7 @@ export function App() {
               setGroupDetailOpen(false);
               setGroupPickerMode('invite');
             }}
-            onLeave={async () => {
-              const isOwner = activeConversation.ownerId === myId;
-              if (!window.confirm(isOwner ? '确定解散该群聊吗？群内所有成员和消息都会被移除。' : '确定退出该群聊吗？')) return;
-              try {
-                await backend.leaveGroup(activeConversation.id);
-                setGroupDetailOpen(false);
-                activeConvRef.current = null;
-                setActiveConvId(null);
-                setMessages([]);
-                await refreshConversations();
-                showToast(isOwner ? '群聊已解散' : '已退出群聊');
-              } catch (e: any) {
-                showToast(e?.message || '操作失败');
-              }
-            }}
+            onLeave={() => requestLeaveGroup(activeConversation.id)}
           />
         )}
       </Modal>
@@ -1103,22 +1360,17 @@ export function App() {
               maxLength: 500,
             })
           }
-          onLeaveGroup={async () => {
-            if (!activeConversation || activeConversation.type !== 'group') return;
-            const isOwner = activeConversation.ownerId === myId;
-            if (!window.confirm(isOwner ? '确定解散该群聊吗？' : '确定退出该群聊吗？')) return;
-            try {
-              await backend.leaveGroup(activeConversation.id);
-              activeConvRef.current = null;
-              setActiveConvId(null);
-              setMessages([]);
-              await refreshConversations();
-              showToast(isOwner ? '群聊已解散' : '已退出群聊');
-            } catch (e: any) {
-              showToast(e?.message || '操作失败');
-            }
+          onLeaveGroup={() => {
+            if (activeConversation && activeConversation.type === 'group') requestLeaveGroup(activeConversation.id);
           }}
-          onSearchMessages={(q) => backend.searchMessages(q)}
+          onRemoveMember={handleRemoveMember}
+          onSearchMessages={searchMessagesCb}
+          hasMoreBefore={hasMoreBefore}
+          onLoadOlder={handleLoadOlder}
+          scrollTarget={scrollTarget}
+          onClearScrollTarget={clearScrollTarget}
+          onJumpToMessage={jumpToMessageProp}
+          realtimeOk={realtimeOk}
           onProfileUpdated={sharedProfileProps.onProfileUpdated}
           onSignOut={handleSignOut}
           onOpenConfig={openConfigScreen}
@@ -1151,6 +1403,11 @@ export function App() {
               if (lobbyConv) handleSelectConversation(lobbyConv.id);
             }}
             onOpenContacts={() => setTab('contacts')}
+            hasMoreBefore={hasMoreBefore}
+            onLoadOlder={handleLoadOlder}
+            scrollTarget={scrollTarget}
+            onClearScrollTarget={clearScrollTarget}
+            onJumpToMessage={jumpToMessageProp}
             {...chatActions}
           />
         </div>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ConversationItem, MessageItem, UserProfile } from '../lib/types';
 import { formatMessagePreview } from '../lib/types';
 import type { ChatBackend } from '../lib/chatApi';
@@ -63,6 +63,13 @@ interface DesktopWebProps {
   onEditGroupAnnouncement: () => void;
   onLeaveGroup: () => void;
   onSearchMessages: (query: string) => Promise<MessageItem[]>;
+  hasMoreBefore?: boolean;
+  onLoadOlder?: () => Promise<number>;
+  scrollTarget?: { id: string; nonce: number } | null;
+  onClearScrollTarget?: () => void;
+  onJumpToMessage: (msgId: string, convId?: string) => void;
+  onRemoveMember?: (userId: string) => void;
+  realtimeOk?: boolean;
 }
 
 function sameGroup(prev: MessageItem | undefined, cur: MessageItem): boolean {
@@ -75,16 +82,6 @@ function showTimeSep(prev: MessageItem | undefined, cur: MessageItem): boolean {
   return new Date(cur.created_at).getTime() - new Date(prev.created_at).getTime() > 5 * 60 * 1000;
 }
 
-function jumpToMessage(id: string) {
-  window.setTimeout(() => {
-    const el = document.getElementById(`msg-${id}`);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.classList.add('ring-2', 'ring-md-primary', 'rounded-2xl');
-      window.setTimeout(() => el.classList.remove('ring-2', 'ring-md-primary', 'rounded-2xl'), 1600);
-    }
-  }, 350);
-}
 
 export const DesktopWeb: React.FC<DesktopWebProps> = ({
   backend,
@@ -131,6 +128,13 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   onEditGroupAnnouncement,
   onLeaveGroup,
   onSearchMessages,
+  hasMoreBefore,
+  onLoadOlder,
+  scrollTarget,
+  onClearScrollTarget,
+  onJumpToMessage,
+  onRemoveMember,
+  realtimeOk,
 }) => {
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [groupsOpen, setGroupsOpen] = useState(true);
@@ -149,9 +153,13 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [draftMap, setDraftMap] = useState<Record<string, string>>({});
   const draftKey = activeConversation?.id || '';
-  const draft = draftKey ? (draftKey in draftMap ? draftMap[draftKey] : (localStorage.getItem(`chat_draft_v1:${draftKey}`) || '')) : '';
+  const draft = draftKey
+    ? (draftKey in draftMap ? draftMap[draftKey] : (drafts[draftKey] ?? localStorage.getItem(`chat_draft_v1:${myId}:${draftKey}`) ?? ''))
+    : '';
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [newMsgHint, setNewMsgHint] = useState(false);
   const [replyTarget, setReplyTarget] = useState<MessageItem | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; msg: MessageItem } | null>(null);
 
@@ -165,7 +173,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
 
   const sideTab: 'chats' | 'contacts' = tab === 'contacts' ? 'contacts' : 'chats';
   const tabHighlight: 'chats' | 'contacts' | null = tab === 'me' ? null : sideTab;
-  const totalUnread = conversations.reduce((acc, c) => acc + c.unreadCount, 0);
+  const totalUnread = conversations.reduce((acc, c) => acc + (c.muted ? 0 : c.unreadCount), 0);
 
   // Global keyboard shortcut Ctrl/Cmd + K
   useEffect(() => {
@@ -198,10 +206,68 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
     if (inputRef.current) inputRef.current.style.height = 'auto';
   }, [activeConversation?.id]);
 
-  useEffect(() => {
+  const nearBottomRef = useRef(true);
+  const lastScrollConvRef = useRef<string | null>(null);
+  const lastMsgIdRef = useRef<string | null>(null);
+  const prependAnchorRef = useRef<{ height: number; top: number } | null>(null);
+
+  // 智能滚动：切换会话/贴近底部/自己发送时吸底；阅读历史时来新消息仅显示提示；加载历史保持锚点
+  useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, activeConvId]);
+    if (!el) return;
+    if (prependAnchorRef.current) {
+      const { height, top } = prependAnchorRef.current;
+      prependAnchorRef.current = null;
+      lastMsgIdRef.current = messages[messages.length - 1]?.id || null;
+      el.scrollTop = top + Math.max(0, el.scrollHeight - height);
+      return;
+    }
+    if (lastScrollConvRef.current !== activeConvId) {
+      lastScrollConvRef.current = activeConvId;
+      lastMsgIdRef.current = messages[messages.length - 1]?.id || null;
+      nearBottomRef.current = true;
+      setNewMsgHint(false);
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    const last = messages[messages.length - 1];
+    const isNewTail = !!last && last.id !== lastMsgIdRef.current;
+    lastMsgIdRef.current = last?.id || null;
+    if (nearBottomRef.current || (last && last.sender_id === myId && isNewTail)) {
+      el.scrollTop = el.scrollHeight;
+      nearBottomRef.current = true;
+      setNewMsgHint(false);
+    } else if (isNewTail) {
+      setNewMsgHint(true);
+    }
+  }, [messages, activeConvId, myId]);
+
+  // 点击引用或搜索结果定位：可靠滚动并高亮目标消息
+  useEffect(() => {
+    if (!scrollTarget) return;
+    const el = document.getElementById(`msg-${scrollTarget.id}`);
+    if (!el) return;
+    nearBottomRef.current = false;
+    el.scrollIntoView({ behavior: 'auto', block: 'center' });
+    el.classList.add('ring-2', 'ring-md-primary', 'rounded-2xl');
+    window.setTimeout(() => el.classList.remove('ring-2', 'ring-md-primary', 'rounded-2xl'), 2000);
+    onClearScrollTarget?.();
+  }, [scrollTarget, messages, onClearScrollTarget]);
+
+  const handleLoadOlderClick = async () => {
+    const el = scrollRef.current;
+    if (!el || !onLoadOlder || loadingOlder) return;
+    prependAnchorRef.current = { height: el.scrollHeight, top: el.scrollTop };
+    setLoadingOlder(true);
+    try {
+      const n = await onLoadOlder();
+      if (n === 0) prependAnchorRef.current = null;
+    } catch {
+      prependAnchorRef.current = null;
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
 
   useEffect(() => () => window.clearTimeout(pressTimerRef.current), []);
 
@@ -235,7 +301,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
     const t = window.setTimeout(() => {
       onSearchMessages(gq)
         .then((list) => {
-          if (!cancelled) setMsgSearchResults(list.filter((m) => !conversations.some((c) => c.id === m.conversation_id && c.name.toLowerCase().includes(gq))));
+          if (!cancelled) setMsgSearchResults(list);
         })
         .catch(() => undefined);
     }, 280);
@@ -243,17 +309,18 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
       cancelled = true;
       window.clearTimeout(t);
     };
-  }, [gq, onSearchMessages, conversations]);
+  }, [gq, onSearchMessages]);
 
   const doSend = useCallback(async () => {
-    const text = draft.trim();
-    if (!text || !activeConversation) return;
+    const text = draft;
+    if (!text.trim() || !activeConversation) return;
     setDraftMap((m) => ({ ...m, [draftKey]: '' }));
     onDraftChange(activeConversation.id, '');
     setSending(true);
     setEmojiOpen(false);
     const repId = replyTarget?.id || null;
     setReplyTarget(null);
+    nearBottomRef.current = true;
     if (inputRef.current) inputRef.current.style.height = 'auto';
     try {
       await onSend(text, repId);
@@ -264,7 +331,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
       setSending(false);
       inputRef.current?.focus();
     }
-  }, [draft, draftKey, sending, activeConversation, onSend, replyTarget, onDraftChange]);
+  }, [draft, draftKey, activeConversation, onSend, replyTarget, onDraftChange]);
 
   const handleFilePicked = async (e: React.ChangeEvent<HTMLInputElement>, kind: 'image' | 'file') => {
     const file = e.target.files?.[0];
@@ -312,6 +379,9 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
         key={c.id}
         role="button"
         tabIndex={0}
+        data-conv-id={c.id}
+        data-conv-name={c.name}
+        data-conv-type={c.type}
         onClick={() => {
           if (tab !== 'chats') onChangeTab('chats');
           onSelectConversation(c.id);
@@ -603,8 +673,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                                 setGlobalOpen(false);
                                 setGlobalQuery('');
                                 onChangeTab('chats');
-                                onSelectConversation(cid);
-                                jumpToMessage(m.id);
+                                onJumpToMessage(m.id, cid);
                               }}
                               className="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left hover:bg-md-container"
                             >
@@ -872,8 +941,8 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
 
           <div className="flex h-9 shrink-0 items-center justify-between border-t border-md-outline-variant bg-md-bg px-4 text-[11px] text-md-secondary">
             <span className="flex items-center gap-1.5">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#1e8e3e]" />
-              {isDemo ? '本地演示模式' : '实时连接正常'}
+              <span className={`h-1.5 w-1.5 rounded-full ${isDemo || realtimeOk !== false ? 'bg-[#1e8e3e]' : 'bg-md-error'}`} />
+              {isDemo ? '本地演示模式' : realtimeOk !== false ? '实时连接正常' : '连接已断开，重连中…'}
             </span>
             <span>{onlineIds.size} 人在线</span>
           </div>
@@ -1058,8 +1127,30 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
               )}
 
               {/* Message stream */}
-              <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto bg-md-surface">
+              <div className="relative min-h-0 flex-1 overflow-hidden">
+              <div
+                ref={scrollRef}
+                onScroll={() => {
+                  const el = scrollRef.current;
+                  if (!el) return;
+                  const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+                  nearBottomRef.current = near;
+                  if (near) setNewMsgHint(false);
+                }}
+                className="h-full w-full overflow-y-auto overflow-x-hidden bg-md-surface"
+              >
                 <div className="mx-auto w-full max-w-[860px] px-6 py-6">
+                  {hasMoreBefore && !chatQuery.trim() && onLoadOlder && (
+                    <div className="mb-4 text-center">
+                      <button
+                        onClick={handleLoadOlderClick}
+                        disabled={loadingOlder}
+                        className="h-8 rounded-full bg-md-container px-4 text-[12px] font-medium text-md-primary transition hover:bg-md-container-high disabled:opacity-60"
+                      >
+                        {loadingOlder ? '正在加载…' : '加载更早的消息'}
+                      </button>
+                    </div>
+                  )}
                   <div className="mb-6 flex items-start gap-4 rounded-3xl bg-md-container p-5">
                     <Avatar name={activeConversation.name} url={activeConversation.avatarUrl} size={44} group={activeConversation.type === 'group'} />
                     <div>
@@ -1114,7 +1205,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                                 )}
                               </div>
                             )}
-                            <div className={`flex max-w-[68%] flex-col ${mine ? 'items-end' : 'items-start'}`}>
+                            <div className={`flex min-w-0 max-w-[68%] flex-col ${mine ? 'items-end' : 'items-start'}`}>
                               {!mine && firstInGroup && (
                                 <button
                                   onClick={() => onOpenUserProfile({ id: m.sender_id, username: m.sender_username || m.sender_name, avatar_url: m.sender_avatar_url })}
@@ -1123,8 +1214,8 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                                   {m.sender_name || '好友'}
                                 </button>
                               )}
-                              <div className={`group flex items-center gap-1.5 ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
-                                <div
+                              <div className={`group flex max-w-full min-w-0 items-center gap-1.5 ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
+                                <div className="max-w-full min-w-0"
                                   onContextMenu={(e) => {
                                     e.preventDefault();
                                     setMenu({ x: e.clientX, y: e.clientY, msg: m });
@@ -1145,7 +1236,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                                   onPointerCancel={() => window.clearTimeout(pressTimerRef.current)}
                                   onPointerLeave={() => window.clearTimeout(pressTimerRef.current)}
                                 >
-                                  <MessageBody msg={m} mine={mine} onOpenImage={onOpenImage} onJumpTo={jumpToMessage} />
+                                  <MessageBody msg={m} mine={mine} onOpenImage={onOpenImage} onJumpTo={(id) => onJumpToMessage(id)} />
                                 </div>
                                 <button
                                   onClick={(e) => {
@@ -1173,6 +1264,19 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                     })
                   )}
                 </div>
+              </div>
+              {newMsgHint && (
+                <button
+                  onClick={() => {
+                    nearBottomRef.current = true;
+                    setNewMsgHint(false);
+                    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+                  }}
+                  className="absolute bottom-3 left-1/2 z-20 -translate-x-1/2 rounded-full bg-md-primary-bg px-4 py-1.5 text-[12px] font-medium text-md-on-primary shadow-lg"
+                >
+                  ↓ 有新消息，回到底部
+                </button>
+              )}
               </div>
 
               {/* Composer */}
@@ -1235,9 +1339,13 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                           for (const item of items) {
                             if (item.type.startsWith('image/')) {
                               const f = item.getAsFile();
-                              if (f && onSendFile) {
+                              if (f && onSendFile && !uploading) {
                                 e.preventDefault();
-                                onSendFile(f, 'image').catch(() => undefined);
+                                setUploading(true);
+                                onSendFile(f, 'image', replyTarget?.id || null)
+                                  .then(() => setReplyTarget(null))
+                                  .catch(() => undefined)
+                                  .finally(() => setUploading(false));
                               }
                               return;
                             }
@@ -1291,7 +1399,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                           <button
                             type="button"
                             onClick={doSend}
-                            disabled={!draft.trim() || sending}
+                            disabled={!draft.trim()}
                             aria-label="发送"
                             title="发送"
                             className={`flex h-9 w-9 items-center justify-center rounded-full transition ${
@@ -1386,6 +1494,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                     onEditAnnouncement={onEditGroupAnnouncement}
                     onInvite={() => onOpenGroupPicker('invite')}
                     onLeave={onLeaveGroup}
+                    onRemoveMember={onRemoveMember}
                   />
                 </div>
               )}
