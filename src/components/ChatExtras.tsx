@@ -4,6 +4,7 @@ import { formatMessagePreview } from '../lib/types';
 import { Avatar } from './Avatar';
 import { Icon, type IconName } from './Icon';
 import { formatListTime } from './ChatViews';
+import { GithubCard, GitHubMark } from './GithubCard';
 
 export const EMOJI_LIST = [
   '😀', '😄', '😊', '🥰', '😍', '🤩', '😂', '🤣', '😅', '😭', '🥹', '😢', '😡', '🤬', '😱', '😳',
@@ -283,7 +284,32 @@ export const ProfileCardModal: React.FC<{
           {online ? '在线' : '离线'}
           {isFriend && <span className="ml-1.5 rounded bg-md-sel px-1.5 py-0.5 text-[10px] font-medium text-md-on-sel">好友</span>}
         </div>
+        {(user.email_verified || user.github_login) && (
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5 text-[11px]">
+            {user.email_verified && (
+              <span className="inline-flex items-center gap-0.5 rounded-full bg-[#1e8e3e]/10 px-2 py-0.5 font-medium text-[#137333] dark:text-[#6dd58c]">
+                <Icon name="verified" size={12} />
+                已验证邮箱
+              </span>
+            )}
+            {user.github_login && (
+              <a
+                href={`https://github.com/${user.github_login}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-full bg-md-container px-2.5 py-0.5 font-mono font-medium text-md-primary hover:bg-md-container-high"
+              >
+                <GitHubMark size={12} />@{user.github_login}
+              </a>
+            )}
+          </div>
+        )}
         {user.bio && <p className="mt-3 rounded-2xl bg-md-container px-4 py-2.5 text-[13px] leading-relaxed text-md-secondary">{user.bio}</p>}
+        {user.github_data && (
+          <div className="mt-4 text-left">
+            <GithubCard profile={user} compact />
+          </div>
+        )}
       </div>
 
       {!isSelf && (

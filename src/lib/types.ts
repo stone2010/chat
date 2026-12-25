@@ -1,3 +1,36 @@
+export interface GithubRepoItem {
+  name: string;
+  description?: string;
+  stars: number;
+  language?: string | null;
+  url: string;
+}
+
+export interface GithubLanguageStat {
+  name: string;
+  percent: number;
+  color: string;
+}
+
+export interface GithubSnapshot {
+  login?: string;
+  avatar_url?: string | null;
+  name?: string | null;
+  bio?: string | null;
+  location?: string | null;
+  html_url: string;
+  public_repos: number;
+  public_gists?: number;
+  followers: number;
+  following: number;
+  total_stars: number;
+  created_at?: string | null;
+  top_repos?: GithubRepoItem[];
+  languages?: GithubLanguageStat[];
+  activity?: number[];
+  synced_at?: string;
+}
+
 export interface UserProfile {
   id: string;
   username: string;
@@ -6,6 +39,33 @@ export interface UserProfile {
   avatar_url?: string | null;
   /** 当前登录用户给该联系人设置的备注（仅本人可见） */
   remark?: string | null;
+  /** 邮箱是否已通过 Supabase Auth 验证（由数据库触发器从 auth.users 同步） */
+  email_verified?: boolean;
+  github_login?: string | null;
+  github_data?: GithubSnapshot | null;
+  github_bound_at?: string | null;
+}
+
+export interface ContactMatchItem {
+  email: string;
+  id: string;
+  username: string;
+  avatar_url?: string | null;
+  avatar_color?: string;
+  is_friend?: boolean;
+}
+
+export interface GithubFriendMatchedItem {
+  github: { github_id: number; login: string; avatar_url: string; html_url: string };
+  profile: UserProfile;
+}
+
+export interface GithubFriendsResult {
+  ok: boolean;
+  github_login: string;
+  total_count: number;
+  matched: GithubFriendMatchedItem[];
+  unmatched: Array<{ github_id: number; login: string; avatar_url: string; html_url: string }>;
 }
 
 export type MessageType = 'text' | 'image' | 'file';

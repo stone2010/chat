@@ -52,6 +52,31 @@ function useIsDesktop(breakpoint = 960): boolean {
 
 type Screen = 'loading' | 'onboarding' | 'setup' | 'auth' | 'main';
 const DRAFT_PREFIX = 'chat_draft_v1:';
+const PENDING_INVITE_KEY = 'chat_pending_invite_uid';
+
+function captureUrlLaunchParams(): { pendingInvite?: string; isRecovery?: boolean } {
+  try {
+    const url = new URL(window.location.href);
+    const invite = url.searchParams.get('invite');
+    const out: { pendingInvite?: string; isRecovery?: boolean } = {};
+    let changed = false;
+    if (invite && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(invite)) {
+      try { localStorage.setItem(PENDING_INVITE_KEY, invite.toLowerCase()); } catch { /* ignore */ }
+      out.pendingInvite = invite.toLowerCase();
+      url.searchParams.delete('invite');
+      changed = true;
+    }
+    if (url.hash && url.hash.includes('type=recovery')) {
+      out.isRecovery = true;
+    }
+    if (changed) {
+      window.history.replaceState(window.history.state, '', url.toString());
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
 
 function readDraftsForUser(uid: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -345,7 +370,31 @@ export function App() {
     await Promise.all([refreshConversations(), refreshProfiles(true), refreshFriends()]);
   }, [refreshConversations, refreshProfiles, refreshFriends]);
 
+  const applyPendingInviteIfNeeded = useCallback(async (b: ChatBackend) => {
+    let inviter = '';
+    try {
+      inviter = localStorage.getItem(PENDING_INVITE_KEY) || '';
+    } catch { /* ignore */ }
+    if (!inviter || inviter === b.getCurrentUserId()) {
+      try { localStorage.removeItem(PENDING_INVITE_KEY); } catch { /* ignore */ }
+      return;
+    }
+    try {
+      const r = await b.applyInvite(inviter);
+      try { localStorage.removeItem(PENDING_INVITE_KEY); } catch { /* ignore */ }
+      if (r.status === 'sent') showToast('邀请已接收：已向邀请人发送好友申请');
+      else if (r.status === 'auto_accepted') {
+        showToast('邀请已生效：你们已自动成为好友');
+        await refreshFriends();
+      } else if (r.status === 'already_friend') showToast('你已和邀请人是好友');
+      else if (r.status === 'already_sent') showToast('好友申请此前已发送，请等待对方确认');
+    } catch {
+      // keep pending invite for next launch if network error
+    }
+  }, [refreshFriends]);
+
   const runInit = useCallback(async () => {
+    const launch = captureUrlLaunchParams();
     ensureNotificationChannels().catch(() => undefined);
 
     if (isNativeAndroid && localStorage.getItem(ONBOARDING_KEY) !== '1') {
@@ -365,6 +414,14 @@ export function App() {
         const user = await b.restoreSession();
         if (user) {
           await setupBackendSession(b);
+          applyPendingInviteIfNeeded(b).catch(() => undefined);
+          if (launch.isRecovery) {
+            window.setTimeout(() => {
+              setPasswordOpen(true);
+              showToast('邮箱验证成功，请设置新密码');
+              try { window.history.replaceState({}, '', window.location.pathname + window.location.search); } catch { /* ignore */ }
+            }, 800);
+          }
           return;
         }
       } catch (e) {
@@ -376,7 +433,20 @@ export function App() {
       return;
     }
     setScreen('setup');
-  }, [setupBackendSession]);
+  }, [setupBackendSession, applyPendingInviteIfNeeded]);
+
+  useEffect(() => {
+    // 邮件链接回调兜底：当链接带回 recovery session 时自动弹出设置新密码
+    const b = backendRef.current || (getStoredConfig() ? new SupabaseBackend(getStoredConfig()!) : null);
+    if (!b || !('client' in b)) return;
+    const sub = (b as SupabaseBackend).client.auth.onAuthStateChange((event) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordOpen(true);
+        showToast('请设置你的新密码');
+      }
+    });
+    return () => sub.data.subscription.unsubscribe();
+  }, []);
 
   useEffect(() => {
     runInit().catch((e) => {
@@ -1038,7 +1108,7 @@ export function App() {
       <>
         <AuthPage
           backend={backend}
-          onAuthed={() => setupBackendSession(backend).catch((e) => showToast(e?.message || '初始化失败，请确认已运行建表 SQL'))}
+          onAuthed={async () => { await setupBackendSession(backend).catch((e) => showToast(e?.message || '初始化失败，请确认已运行建表 SQL')); if (backendRef.current) applyPendingInviteIfNeeded(backendRef.current).catch(() => undefined); }}
           onOpenConfig={openConfigScreen}
         />
         {toast && <Toast msg={toast} />}
@@ -1090,6 +1160,7 @@ export function App() {
     onReplayOnboarding: handleReplayOnboarding,
     onChangePassword: backend.mode === 'demo' ? undefined : () => setPasswordOpen(true),
     onToast: showToast,
+    onOpenDirect: handleOpenDirect,
   };
 
   // 各端共用的回调集合
@@ -1435,6 +1506,8 @@ export function App() {
             )}
             {tab === 'contacts' && (
               <ContactsPane
+                backend={backend}
+                myEmail={backend.getCurrentUserEmail()}
                 profiles={profiles}
                 onlineIds={onlineIds}
                 myId={myId}

@@ -1,7 +1,9 @@
 import type { SupabaseClient, User } from '@supabase/supabase-js';
 import { getSupabaseClient, saveSupabaseConfig } from './supabaseClient';
 import type {
+  ContactMatchItem,
   ConversationItem,
+  GithubFriendsResult,
   FriendData,
   FriendRequestItem,
   MessageItem,
@@ -46,7 +48,10 @@ export interface ChatBackend {
   authSignIn(email: string, password: string): Promise<AuthResult>;
   authSignUp(email: string, password: string, username: string): Promise<AuthResult>;
   authSignInAnonymous(): Promise<AuthResult>;
-  signOut(): Promise<void>;
+  authVerifyEmailOtp(email: string, token: string): Promise<AuthResult>;
+  authResendSignupOtp(email: string): Promise<AuthResult>;
+  authRequestPasswordReset(email: string): Promise<AuthResult>;
+  authVerifyRecoveryOtp(email: string, token: string): Promise<AuthResult>;  signOut(): Promise<void>;
   getMyProfile(): Promise<UserProfile | null>;
   updateMyProfile(patch: Partial<Pick<UserProfile, 'username' | 'bio' | 'avatar_url'>>): Promise<UserProfile>;
   loadConversations(): Promise<ConversationItem[]>;
@@ -68,7 +73,12 @@ export interface ChatBackend {
   sendFriendRequest(peerId: string, verifyMsg?: string): Promise<void>;
   respondFriendRequest(reqId: string, accept: boolean): Promise<void>;
   deleteFriend(peerId: string): Promise<void>;
-
+  matchContacts(emails: string[]): Promise<ContactMatchItem[]>;
+  applyInvite(inviterUid: string): Promise<{ status: string }>;
+  githubBind(token: string): Promise<UserProfile>;
+  githubRefresh(token?: string): Promise<UserProfile>;
+  githubUnbind(): Promise<void>;
+  githubFriends(token?: string): Promise<GithubFriendsResult>;
   // 消息操作、表情回应与附件
   recallMessage(messageId: string): Promise<void>;
   toggleReaction(messageId: string, emoji: string): Promise<void>;
@@ -165,23 +175,81 @@ export class SupabaseBackend implements ChatBackend {
     return { ok: true };
   }
 
+  private emailRedirectUrl(): string {
+    return 'https://stone2010.github.io/chat/';
+  }
+
   async authSignUp(email: string, password: string, username: string): Promise<AuthResult> {
+    const cleanEmail = email.trim().toLowerCase();
     const { data, error } = await this.client.auth.signUp({
-      email,
+      email: cleanEmail,
       password,
-      options: { data: { username: username.trim() || email.split('@')[0] } },
+      options: {
+        data: { username: username.trim() || cleanEmail.split('@')[0] },
+        emailRedirectTo: this.emailRedirectUrl(),
+      },
     });
     if (error) return { ok: false, message: translateAuthError(error.message) };
     if (!data.session) {
       return {
         ok: false,
         needEmailConfirm: true,
-        message: '注册成功！请前往邮箱点击确认链接后登录。\n（如需注册后直接登录，可在 Supabase 后台 Authentication 中关闭 Confirm email）',
+        message: `验证邮件已发送至 ${cleanEmail}。请查看收件箱（或垃圾邮件），输入邮件中的验证码或点击确认链接完成验证。`,
       };
     }
     this.userId = data.user!.id;
-    this.email = data.user?.email || email;
+    this.email = data.user?.email || cleanEmail;
     await this.ensureMyProfileExists(data.user!);
+    return { ok: true };
+  }
+
+  async authVerifyEmailOtp(email: string, token: string): Promise<AuthResult> {
+    const { data, error } = await this.client.auth.verifyOtp({
+      email: email.trim().toLowerCase(),
+      token: token.trim(),
+      type: 'signup',
+    });
+    if (error) return { ok: false, message: translateAuthError(error.message) };
+    if (!data.user || !data.session) return { ok: false, message: '验证未成功，请检查验证码或重试' };
+    this.userId = data.user.id;
+    this.email = data.user.email || email.trim().toLowerCase();
+    await this.ensureMyProfileExists(data.user);
+    return { ok: true };
+  }
+
+  async authResendSignupOtp(email: string): Promise<AuthResult> {
+    const { error } = await this.client.auth.resend({
+      type: 'signup',
+      email: email.trim().toLowerCase(),
+      options: { emailRedirectTo: this.emailRedirectUrl() },
+    });
+    if (error) {
+      if (/already confirmed|already registered/i.test(error.message)) {
+        return { ok: true, message: '该邮箱已经完成验证，请直接登录' };
+      }
+      return { ok: false, message: translateAuthError(error.message) };
+    }
+    return { ok: true, message: '新的验证邮件已发送，请查收收件箱（或垃圾邮件）' };
+  }
+
+  async authRequestPasswordReset(email: string): Promise<AuthResult> {
+    const { error } = await this.client.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+      redirectTo: this.emailRedirectUrl(),
+    });
+    if (error) return { ok: false, message: translateAuthError(error.message) };
+    return { ok: true, message: '若该邮箱已注册，重置邮件已发送，请查收验证码' };
+  }
+
+  async authVerifyRecoveryOtp(email: string, token: string): Promise<AuthResult> {
+    const { data, error } = await this.client.auth.verifyOtp({
+      email: email.trim().toLowerCase(),
+      token: token.trim(),
+      type: 'recovery',
+    });
+    if (error) return { ok: false, message: translateAuthError(error.message) };
+    if (!data.session) return { ok: false, message: '验证失败，请重新获取验证码' };
+    this.userId = data.user!.id;
+    this.email = data.user?.email || email.trim().toLowerCase();
     return { ok: true };
   }
 
@@ -390,6 +458,74 @@ export class SupabaseBackend implements ChatBackend {
       .eq('status', 'accepted')
       .or(`and(requester_id.eq.${uid},addressee_id.eq.${peerId}),and(requester_id.eq.${peerId},addressee_id.eq.${uid})`);
     if (error) throw new Error(error.message);
+  }
+
+  async matchContacts(emails: string[]): Promise<ContactMatchItem[]> {
+    await this.ensureUser();
+    const clean = Array.from(new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean))).slice(0, 400);
+    if (clean.length === 0) return [];
+    const { data, error } = await this.client.rpc('chat_match_contacts', { emails: clean });
+    if (error) throw new Error(error.message);
+    return Array.isArray(data) ? (data as ContactMatchItem[]) : [];
+  }
+
+  async applyInvite(inviterUid: string): Promise<{ status: string }> {
+    await this.ensureUser();
+    const { data, error } = await this.client.rpc('chat_apply_invite', { inviter_uid: inviterUid });
+    if (error) throw new Error(error.message);
+    return (data || { status: 'unknown' }) as { status: string };
+  }
+
+  private async invokeGithub(action: string, token?: string): Promise<any> {
+    const { data, error } = await this.client.functions.invoke('chat-github', {
+      body: { action, ...(token ? { token } : {}) },
+    });
+    if (error) {
+      let msg = error.message || 'GitHub 服务请求失败';
+      try {
+        const ctx: any = (error as any).context;
+        if (ctx && typeof ctx.json === 'function') {
+          const body = await ctx.json();
+          if (body?.error) msg = body.error;
+        }
+      } catch {
+        // keep fallback message
+      }
+      throw new Error(msg);
+    }
+    if (data?.error) throw new Error(data.error);
+    return data;
+  }
+
+  async githubBind(token: string): Promise<UserProfile> {
+    const uid = await this.ensureUser();
+    const res = await this.invokeGithub('bind', token.trim());
+    const p = res.profile as UserProfile;
+    if (p && p.id === uid) this.profilesCache.set(uid, p);
+    return p;
+  }
+
+  async githubRefresh(token?: string): Promise<UserProfile> {
+    const uid = await this.ensureUser();
+    const res = await this.invokeGithub('refresh', token?.trim() || undefined);
+    const p = res.profile as UserProfile;
+    if (p && p.id === uid) this.profilesCache.set(uid, p);
+    return p;
+  }
+
+  async githubUnbind(): Promise<void> {
+    await this.ensureUser();
+    await this.invokeGithub('unbind');
+    const cur = this.profilesCache.get(this.userId || '');
+    if (cur) {
+      this.profilesCache.set(cur.id, { ...cur, github_login: null, github_data: null, github_bound_at: null } as UserProfile);
+    }
+  }
+
+  async githubFriends(token?: string): Promise<GithubFriendsResult> {
+    await this.ensureUser();
+    const res = await this.invokeGithub('friends', token?.trim() || undefined);
+    return res as GithubFriendsResult;
   }
 
   async ensureLobbyJoined(): Promise<void> {
@@ -1109,13 +1245,22 @@ export async function testSupabaseConnection(cfg: SupabaseConfig): Promise<{ ok:
 
 function translateAuthError(msg: string): string {
   if (msg.includes('Invalid login credentials')) return '邮箱或密码不正确';
-  if (msg.includes('User already registered')) return '该邮箱已注册，请直接登录';
+  if (msg.includes('User already registered')) return '该邮箱已注册，请直接登录（忘记密码可点击下方找回）';
   if (msg.includes('Password should be at least')) return '密码长度至少需要 6 位';
   if (msg.includes('New password should be different')) return '新密码不能与旧密码相同';
   if (msg.includes('Anonymous sign-ins are disabled')) {
-    return '匿名登录未开启。请在 Supabase 后台 Authentication -> Providers 中开启 Anonymous Sign-Ins，或直接使用邮箱注册。';
+    return '匿名登录未开启，请直接使用邮箱注册或登录';
   }
-  if (msg.includes('Email not confirmed')) return '邮箱尚未确认，请先点击邮件中的验证链接，或在后台关闭 Confirm email。';
+  if (msg.includes('Email not confirmed')) return '邮箱尚未完成验证，请先完成邮箱验证（可在下方点击去验证）';
+  if (msg.includes('Token has expired or is invalid') || msg.includes('otp_expired')) {
+    return '验证码错误或已过期，请核对后重试或重新获取';
+  }
+  if (msg.includes('For security purposes, you can only request this')) return '操作太频繁了，请稍等约 30 秒后再试';
+  if (msg.toLowerCase().includes('email rate limit exceeded')) return '验证邮件发送已达当前小时上限，请稍后再试';
+  if (msg.toLowerCase().includes('email address not authorized') || msg.toLowerCase().includes('not authorized')) {
+    return '当前发信通道暂未授权该邮箱，请联系管理员完成 SMTP 配置后重试';
+  }
+  if (msg.toLowerCase().includes('invalid email') || msg.includes('email_address_invalid')) return '邮箱地址格式无效';
   return msg;
 }
 
@@ -1253,6 +1398,18 @@ export class DemoBackend implements ChatBackend {
   }
   async authSignInAnonymous() {
     return { ok: true };
+  }
+  async authVerifyEmailOtp() { return { ok: true }; }
+  async authResendSignupOtp() { return { ok: true, message: '演示模式无需验证邮件' }; }
+  async authRequestPasswordReset() { return { ok: true, message: '演示模式' }; }
+  async authVerifyRecoveryOtp() { return { ok: true }; }
+  async matchContacts(): Promise<ContactMatchItem[]> { return []; }
+  async applyInvite(): Promise<{ status: string }> { return { status: 'self' }; }
+  async githubBind(): Promise<UserProfile> { return this.state.me; }
+  async githubRefresh(): Promise<UserProfile> { return this.state.me; }
+  async githubUnbind(): Promise<void> {}
+  async githubFriends(): Promise<GithubFriendsResult> {
+    return { ok: true, github_login: 'demo', total_count: 0, matched: [], unmatched: [] };
   }
   async signOut() {}
 

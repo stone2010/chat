@@ -5,6 +5,7 @@ import type { ChatBackend } from '../lib/chatApi';
 import { Avatar } from './Avatar';
 import { Icon, type IconName } from './Icon';
 import { ProfilePane, formatDayLabel, formatListTime, type TabKey, type ThemeMode } from './ChatViews';
+import { ContactsSyncModal } from './CommunityModals';
 import {
   EMOJI_LIST,
   GroupDetailPanel,
@@ -144,6 +145,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   const [rightPanelOpen, setRightPanelOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1240 : false));
   const [searchOpen, setSearchOpen] = useState(false);
   const [chatQuery, setChatQuery] = useState('');
+  const [contactsSyncOpen, setContactsSyncOpen] = useState(false);
   const [contactQuery, setContactQuery] = useState('');
   const [globalQuery, setGlobalQuery] = useState('');
   const [globalOpen, setGlobalOpen] = useState(false);
@@ -507,6 +509,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
     };
 
     return (
+      <>
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-3">
         <div className="px-2.5 pb-2.5">
           <div className="flex h-9 items-center gap-2 rounded-full bg-md-container px-3">
@@ -536,6 +539,19 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
             <Icon name="chevron_right" size={18} className="text-md-tertiary" />
           )}
         </button>
+        {!isDemo && (
+          <button
+            onClick={() => setContactsSyncOpen(true)}
+            data-testid="desktop-contacts-sync-entry"
+            className="mb-2 flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition hover:bg-md-container"
+          >
+            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-md-sel text-md-primary">
+              <Icon name="contact_mail" size={19} />
+            </span>
+            <span className="flex-1 text-[14px] font-medium text-md-on-surface">邮箱通讯录同步</span>
+            <Icon name="chevron_right" size={18} className="text-md-tertiary" />
+          </button>
+        )}
 
         {friends.length > 0 && (
           <div className="mb-2">
@@ -565,6 +581,16 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
           </div>
         )}
       </div>
+      <ContactsSyncModal
+        open={contactsSyncOpen}
+        onClose={() => setContactsSyncOpen(false)}
+        backend={backend}
+        myId={myId}
+        myEmail={email}
+        onOpenDirect={onOpenDirect}
+        onToast={onToast}
+      />
+      </>
     );
   };
 
@@ -978,6 +1004,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                   onToast={onToast}
                   isDesktop
                   embedded
+                  onOpenDirect={onOpenDirect}
                 />
               </div>
             </>

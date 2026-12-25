@@ -4,6 +4,8 @@ import { formatMessagePreview } from '../lib/types';
 import type { ChatBackend } from '../lib/chatApi';
 import { Avatar } from './Avatar';
 import { PermissionCenter } from './PermissionCenter';
+import { GithubCard, GitHubMark } from './GithubCard';
+import { ContactsSyncModal, GithubFriendsModal } from './CommunityModals';
 import { Icon, type IconName } from './Icon';
 import {
   EMOJI_LIST,
@@ -317,6 +319,8 @@ interface ContactsPaneProps {
   onOpenUserProfile?: (p: UserProfile) => void;
   onAddFriend?: (peerId: string) => void;
   isDesktop?: boolean;
+  backend?: ChatBackend;
+  myEmail?: string | null;
 }
 
 export const ContactsPane: React.FC<ContactsPaneProps> = ({
@@ -330,8 +334,11 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({
   onOpenFriendRequests,
   onOpenUserProfile,
   onAddFriend,
+  backend,
+  myEmail,
 }) => {
   const [query, setQuery] = useState('');
+  const [syncOpen, setSyncOpen] = useState(false);
   const others = profiles.filter((p) => p.id !== myId);
   const qq = query.trim().toLowerCase();
   const filtered = others.filter(
@@ -440,6 +447,23 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({
           </button>
         )}
 
+        {backend && (
+          <button
+            onClick={() => setSyncOpen(true)}
+            data-testid="contacts-sync-entry"
+            className="mb-3 flex w-full items-center gap-3 rounded-2xl bg-md-card px-3.5 py-3 text-left transition hover:bg-md-container"
+          >
+            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-md-sel text-md-primary">
+              <Icon name="contact_mail" size={20} />
+            </span>
+            <span className="flex-1">
+              <span className="block text-[15px] font-medium text-md-on-surface">邮箱通讯录</span>
+              <span className="mt-0.5 block text-[12px] text-md-secondary">同步通讯录文件，找到已在 Chat 的好友</span>
+            </span>
+            <Icon name="chevron_right" size={20} className="text-md-tertiary" />
+          </button>
+        )}
+
         {friendsList.length > 0 && (
           <div className="mb-2">
             <div className="px-3 py-1.5 text-[12px] font-medium text-md-secondary">我的好友 · {friendsList.length}</div>
@@ -461,6 +485,16 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({
           </div>
         )}
       </div>
+      {backend && (
+        <ContactsSyncModal
+          open={syncOpen}
+          onClose={() => setSyncOpen(false)}
+          backend={backend}
+          myId={myId}
+          myEmail={myEmail}
+          onOpenDirect={onOpenDirect}
+        />
+      )}
     </div>
   );
 };
@@ -1094,6 +1128,7 @@ interface ProfilePaneProps {
   onToast?: (msg: string) => void;
   isDesktop?: boolean;
   embedded?: boolean;
+  onOpenDirect?: (peerId: string) => void;
 }
 
 export const ProfilePane: React.FC<ProfilePaneProps> = ({
@@ -1110,6 +1145,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
   onChangePassword,
   onToast,
   embedded,
+  onOpenDirect,
 }) => {
   const [editing, setEditing] = useState(false);
   const [username, setUsername] = useState(profile.username);
@@ -1117,6 +1153,64 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
   const [saving, setSaving] = useState(false);
   const [avatarUploading, setAvatarUploading] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement>(null);
+  const [ghBindOpen, setGhBindOpen] = useState(false);
+  const [ghToken, setGhToken] = useState('');
+  const [ghBusy, setGhBusy] = useState(false);
+  const [confirmUnbind, setConfirmUnbind] = useState(false);
+  const [ghFriendsOpen, setGhFriendsOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [emailVerifyOpen, setEmailVerifyOpen] = useState(false);
+  const [verifyCode, setVerifyCode] = useState('');
+  const [verifyTip, setVerifyTip] = useState<string | null>(null);
+
+  const bindGithub = async () => {
+    if (!ghToken.trim() || ghBusy) return;
+    setGhBusy(true);
+    try {
+      const updated = await backend.githubBind(ghToken.trim());
+      setGhToken('');
+      setGhBindOpen(false);
+      onProfileUpdated(updated);
+      onToast?.('GitHub 账号验证并绑定成功');
+    } catch (err: any) {
+      onToast?.(err?.message || 'GitHub 绑定失败');
+    } finally {
+      setGhBusy(false);
+    }
+  };
+
+  const unbindGithub = async () => {
+    if (!confirmUnbind) {
+      setConfirmUnbind(true);
+      return;
+    }
+    setGhBusy(true);
+    try {
+      await backend.githubUnbind();
+      const updated = await backend.getMyProfile();
+      if (updated) onProfileUpdated(updated);
+      setConfirmUnbind(false);
+      onToast?.('已解绑 GitHub 账号');
+    } catch (err: any) {
+      onToast?.(err?.message || '解绑失败');
+    } finally {
+      setGhBusy(false);
+    }
+  };
+
+  const refreshGithub = async () => {
+    if (ghBusy) return;
+    setGhBusy(true);
+    try {
+      const updated = await backend.githubRefresh();
+      onProfileUpdated(updated);
+      onToast?.('GitHub 数据已刷新');
+    } catch (err: any) {
+      onToast?.(err?.message || '刷新失败');
+    } finally {
+      setGhBusy(false);
+    }
+  };
 
   useEffect(() => {
     setUsername(profile.username);
@@ -1178,9 +1272,25 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
               </button>
               <div className="min-w-0 flex-1">
                 <div className="text-[22px] font-medium text-md-on-surface">{profile.username}</div>
-                <div className="mt-0.5 break-all text-[13px] text-md-secondary">
-                  {avatarUploading ? '正在上传头像…' : email || (isDemo ? '演示账号' : '')}
+                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 break-all text-[13px] text-md-secondary">
+                  <span>{avatarUploading ? '正在上传头像…' : email || (isDemo ? '演示账号' : '')}</span>
+                  {!isDemo && email && profile.email_verified && (
+                    <span className="inline-flex items-center gap-0.5 rounded-full bg-[#1e8e3e]/10 px-2 py-0.5 text-[11px] font-medium text-[#137333] dark:text-[#6dd58c]">
+                      <Icon name="verified" size={12} />
+                      邮箱已验证
+                    </span>
+                  )}
                 </div>
+                {!isDemo && email && !profile.email_verified && (
+                  <div className="mt-1">
+                    <button
+                      onClick={() => setEmailVerifyOpen((v) => !v)}
+                      className="text-[12px] font-medium text-md-primary hover:underline"
+                    >
+                      邮箱尚未验证 · 点击验证
+                    </button>
+                  </div>
+                )}
                 {profile.bio && <div className="mt-1.5 text-[14px] text-md-secondary">{profile.bio}</div>}
               </div>
               <button
@@ -1228,7 +1338,151 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
           )}
         </div>
 
+        {emailVerifyOpen && !profile.email_verified && (
+          <div className="mt-4 rounded-3xl border border-md-outline-variant bg-md-card p-5">
+            <div className="text-[14px] font-medium text-md-on-surface">验证邮箱地址</div>
+            <p className="mt-1 text-[12px] leading-relaxed text-md-secondary">向 {email} 发送验证邮件，输入验证码或点击邮件链接即可完成验证。</p>
+            <div className="mt-3 flex gap-2">
+              <input
+                value={verifyCode}
+                onChange={(e) => setVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                placeholder="输入验证码"
+                className="h-10 min-w-0 flex-1 rounded-xl border border-md-outline bg-md-surface px-3 font-mono text-[15px] tracking-widest text-md-on-surface"
+              />
+              <button
+                disabled={ghBusy}
+                onClick={async () => {
+                  setGhBusy(true);
+                  const res = await backend.authVerifyEmailOtp(email || '', verifyCode);
+                  setGhBusy(false);
+                  if (res.ok) {
+                    const updated = await backend.getMyProfile();
+                    if (updated) onProfileUpdated(updated);
+                    setEmailVerifyOpen(false);
+                    setVerifyTip(null);
+                    onToast?.('邮箱验证成功');
+                  } else setVerifyTip(res.message || '验证失败');
+                }}
+                className="h-10 rounded-xl bg-md-primary-bg px-4 text-[13px] font-medium text-md-on-primary disabled:opacity-60"
+              >
+                验证
+              </button>
+            </div>
+            <button
+              disabled={ghBusy}
+              onClick={async () => {
+                setGhBusy(true);
+                const res = await backend.authResendSignupOtp(email || '');
+                setGhBusy(false);
+                setVerifyTip(res.message || null);
+              }}
+              className="mt-2.5 text-[12px] font-medium text-md-primary"
+            >
+              发送 / 重发验证邮件
+            </button>
+            {verifyTip && <p className="mt-1.5 text-[12px] text-md-secondary">{verifyTip}</p>}
+          </div>
+        )}
+
+        {!isDemo && (
+          <div className="mt-4 rounded-3xl border border-md-outline-variant bg-md-card p-5">
+            <div className="flex items-center justify-between pb-3">
+              <div className="flex items-center gap-2 text-[14px] font-medium text-md-on-surface">
+                <GitHubMark size={18} />
+                <span>GitHub 开发者名片</span>
+              </div>
+              {profile.github_data ? (
+                <span className="font-mono text-[11px] text-[#1e8e3e] dark:text-[#3fb950]">● connected</span>
+              ) : (
+                <span className="text-[12px] text-md-tertiary">未绑定</span>
+              )}
+            </div>
+
+            {profile.github_data ? (
+              <>
+                <GithubCard profile={profile} />
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={refreshGithub}
+                    disabled={ghBusy}
+                    className="flex h-9 items-center gap-1.5 rounded-full bg-md-sel px-3.5 text-[12px] font-medium text-md-on-sel hover:opacity-90 disabled:opacity-50"
+                  >
+                    <Icon name="refresh" size={15} />
+                    刷新数据
+                  </button>
+                  <button
+                    onClick={() => setGhFriendsOpen(true)}
+                    className="flex h-9 items-center gap-1.5 rounded-full bg-md-primary-bg px-3.5 text-[12px] font-medium text-md-on-primary hover:opacity-90"
+                    data-testid="github-friends-btn"
+                  >
+                    <Icon name="group_add" size={16} />
+                    GitHub 好友邀请
+                  </button>
+                  <button
+                    onClick={unbindGithub}
+                    disabled={ghBusy}
+                    className={`ml-auto flex h-9 items-center rounded-full px-3 text-[12px] font-medium ${confirmUnbind ? 'bg-md-error-container text-md-on-error-container' : 'text-md-secondary hover:bg-md-container'}`}
+                  >
+                    {confirmUnbind ? '再次点击确认解绑' : '解绑'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="rounded-2xl border border-dashed border-[#30363d] bg-[#0d1117] p-4 font-mono text-[12px] text-[#8b949e]">
+                <div className="text-[#3fb950]">$ link github --verify-token</div>
+                <p className="mt-2 leading-relaxed">绑定 GitHub 账号后，你的个人主页和好友资料卡会展示科技感开发者名片（仓库、Star、语言栈、活跃度），还能一键邀请 GitHub 好友加入 Chat。</p>
+                {!ghBindOpen ? (
+                  <button
+                    onClick={() => setGhBindOpen(true)}
+                    data-testid="github-bind-open"
+                    className="mt-3 flex h-9 items-center gap-2 rounded-lg bg-[#238636] px-4 font-sans text-[13px] font-medium text-white transition hover:bg-[#2ea043]"
+                  >
+                    <GitHubMark size={16} />
+                    绑定 GitHub 账号
+                  </button>
+                ) : (
+                  <div className="mt-3 space-y-2.5 font-sans">
+                    <div className="rounded-lg bg-[#161b22] p-2.5 text-[11px] leading-relaxed text-[#c9d1d9]">
+                      1. 打开 <a href="https://github.com/settings/tokens/new" target="_blank" rel="noreferrer" className="text-[#58a6ff] underline">GitHub Token 创建页</a>（classic 令牌<b className="text-[#3fb950]">无需勾选任何权限</b>即可）<br/>
+                      2. 生成后复制 ghp_ 开头的 Token 粘贴到下方。Token 仅由服务端用于本次身份核验与公开数据拉取，<b>绝不会保存</b>。
+                    </div>
+                    <input
+                      type="password"
+                      value={ghToken}
+                      onChange={(e) => setGhToken(e.target.value)}
+                      placeholder="ghp_... 或 github_pat_..."
+                      autoComplete="off"
+                      data-testid="github-token-input"
+                      className="h-10 w-full rounded-xl border border-md-outline bg-md-surface px-3 font-mono text-[13px] text-md-on-surface focus:border-md-primary focus:outline-none"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <button onClick={() => { setGhBindOpen(false); setGhToken(''); }} className="h-9 rounded-full px-3 text-[12px] text-md-secondary">取消</button>
+                      <button
+                        onClick={bindGithub}
+                        disabled={ghBusy || !ghToken.trim()}
+                        data-testid="github-bind-submit"
+                        className="h-9 rounded-full bg-md-primary-bg px-4 text-[12px] font-medium text-md-on-primary disabled:opacity-60"
+                      >
+                        {ghBusy ? '正在验证 GitHub…' : '验证并绑定'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="mt-4 divide-y divide-md-outline-variant overflow-hidden rounded-3xl border border-md-outline-variant bg-md-card">
+          {!isDemo && (
+            <button onClick={() => setSyncOpen(true)} data-testid="profile-sync-contacts-btn" className="flex w-full items-center justify-between px-5 py-4 text-left transition hover:bg-md-container/60">
+              <span className="flex items-center gap-2.5 text-[15px] font-medium text-md-on-surface">
+                <Icon name="contact_mail" size={19} className="text-md-secondary" />
+                同步邮箱通讯录
+              </span>
+              <Icon name="chevron_right" size={20} className="text-md-tertiary" />
+            </button>
+          )}
           {onChangePassword && (
             <button onClick={onChangePassword} className="flex w-full items-center justify-between px-5 py-4 text-left transition hover:bg-md-container/60">
               <span className="flex items-center gap-2.5 text-[15px] font-medium text-md-on-surface">
@@ -1303,7 +1557,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
               className="flex w-full items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
             >
               <span className="text-[15px] font-medium text-md-on-surface">关于</span>
-              <span className="text-[13px] text-md-secondary">v1.3.1</span>
+              <span className="text-[13px] text-md-secondary">v1.4.0</span>
             </a>
           </div>
         </details>
@@ -1318,6 +1572,23 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
           </button>
         )}
       </div>
+      <GithubFriendsModal
+        open={ghFriendsOpen}
+        onClose={() => setGhFriendsOpen(false)}
+        backend={backend}
+        myId={profile.id}
+        onOpenDirect={onOpenDirect}
+        onToast={onToast}
+      />
+      <ContactsSyncModal
+        open={syncOpen}
+        onClose={() => setSyncOpen(false)}
+        backend={backend}
+        myId={profile.id}
+        myEmail={email}
+        onOpenDirect={onOpenDirect}
+        onToast={onToast}
+      />
     </div>
   );
 };

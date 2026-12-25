@@ -63,6 +63,19 @@ import lock from '@material-symbols/svg-400/rounded/lock.svg?raw';
 import tag from '@material-symbols/svg-400/rounded/tag.svg?raw';
 import refresh from '@material-symbols/svg-400/rounded/refresh.svg?raw';
 
+
+import mail from "@material-symbols/svg-400/rounded/mail.svg?raw";
+import verified from "@material-symbols/svg-400/rounded/verified.svg?raw";
+import key from "@material-symbols/svg-400/rounded/key.svg?raw";
+import link from "@material-symbols/svg-400/rounded/link.svg?raw";
+import upload from "@material-symbols/svg-400/rounded/upload.svg?raw";
+import code from "@material-symbols/svg-400/rounded/code.svg?raw";
+import hub from "@material-symbols/svg-400/rounded/hub.svg?raw";
+import terminal from "@material-symbols/svg-400/rounded/terminal.svg?raw";
+import mark_email_read from "@material-symbols/svg-400/rounded/mark_email_read.svg?raw";
+import lock_reset from "@material-symbols/svg-400/rounded/lock_reset.svg?raw";
+import contact_mail from "@material-symbols/svg-400/rounded/contact_mail.svg?raw";
+
 const RAW_MAP = {
   chat_bubble,
   forum,
@@ -118,6 +131,17 @@ const RAW_MAP = {
   lock,
   tag,
   refresh,
+  mail,
+  verified,
+  key,
+  link,
+  upload,
+  code,
+  hub,
+  terminal,
+  mark_email_read,
+  lock_reset,
+  contact_mail,
 } as const;
 
 const FILL_MAP: Partial<Record<IconName, string>> = {
