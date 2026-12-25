@@ -178,6 +178,7 @@ export function App() {
 
   const convRetryTimerRef = useRef<number | undefined>(undefined);
   const convLoadSeqRef = useRef(0);
+  const dirRefreshTimerRef = useRef<number | undefined>(undefined);
 
   const refreshConversations = useCallback(async () => {
     const b = backendRef.current;
@@ -377,7 +378,14 @@ export function App() {
           backend.listConversationMembers?.(cid).then((m) => setActiveConvMembers(m)).catch(() => undefined);
         }
       },
-      onDirectoryChange: () => scheduleConversationsRefresh(),
+      onDirectoryChange: () => {
+        // 仅资料表/昵称头像/备注等目录信息变更时刷新联系人资料（低频事件，不与普通消息混用）
+        window.clearTimeout(dirRefreshTimerRef.current);
+        dirRefreshTimerRef.current = window.setTimeout(() => {
+          refreshProfiles();
+          scheduleConversationsRefresh();
+        }, 300);
+      },
       onPresenceChange: (ids) => setOnlineIds(ids),
       onSubscribed: () => {
         // WebSocket 订阅就绪后补拉一次当前会话，覆盖订阅握手期间漏掉的消息
@@ -387,7 +395,7 @@ export function App() {
       },
     });
     return unsubscribe;
-  }, [screen, backend, refreshConversations, scheduleConversationsRefresh, markReadLocally, refreshFriends, loadActiveMessages]);
+  }, [screen, backend, refreshConversations, scheduleConversationsRefresh, markReadLocally, refreshFriends, loadActiveMessages, refreshProfiles]);
 
   // 兜底轮询与回前台补拉：即使 Realtime 偶发断线或事件丢失，也能自动补齐
   const pollBusyRef = useRef(false);
