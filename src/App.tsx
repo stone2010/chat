@@ -392,7 +392,7 @@ export function App() {
   useEffect(() => {
     if (screen !== 'main' || !activeConvId) return;
     const sync = () => {
-      if (!document.hidden && activeConvRef.current === activeConvId) loadActiveMessages(activeConvId, false);
+      if (activeConvRef.current === activeConvId) loadActiveMessages(activeConvId, false);
     };
     const timer = window.setInterval(sync, 15000);
     const onVis = () => {

@@ -120,6 +120,7 @@ export class SupabaseBackend implements ChatBackend {
   private email: string | null = null;
   private profilesCache = new Map<string, UserProfile>();
   private remarksCache: Record<string, string> = {};
+  private lastBgProfileSync = 0;
 
   constructor(cfg: SupabaseConfig) {
     this.client = getSupabaseClient(cfg);
@@ -818,7 +819,19 @@ export class SupabaseBackend implements ChatBackend {
   }
 
   private async hydrateRealtimeMessage(raw: MessageItem): Promise<MessageItem> {
-    await this.refreshProfiles();
+    // 发送者资料已在缓存则立即用缓存渲染（后台异步刷新），避免每次收消息都串行多等 2~4 秒跨洲查询
+    if (this.profilesCache.has(raw.sender_id)) {
+      const now = Date.now();
+      if (now - this.lastBgProfileSync > 10000) {
+        this.lastBgProfileSync = now;
+        this.refreshProfiles().catch(() => undefined);
+      }
+    } else {
+      await Promise.race([
+        this.refreshProfiles().catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    }
     let replyPreview: ReplyPreview | null = null;
     if (raw.reply_to_id) {
       try {
@@ -863,7 +876,13 @@ export class SupabaseBackend implements ChatBackend {
           config: { presence: { key: uid || 'anon' } },
         })
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, async (payload) => {
-          const msg = await this.hydrateRealtimeMessage(payload.new as MessageItem);
+          const raw = payload.new as MessageItem;
+          let msg: MessageItem;
+          try {
+            msg = await this.hydrateRealtimeMessage(raw);
+          } catch {
+            msg = { ...raw, reactions: [] };
+          }
           if (disposed) return;
           cb.onMessage(msg);
           cb.onDirectoryChange();
