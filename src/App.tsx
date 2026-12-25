@@ -12,6 +12,7 @@ import {
 import { OnboardingPage, ONBOARDING_KEY } from './pages/OnboardingPage';
 import { SupabaseSetupPage } from './pages/SupabaseSetupPage';
 import { AuthPage } from './pages/AuthPage';
+import { LandingPage } from './components/LandingPage';
 import { DesktopWeb } from './components/DesktopWeb';
 import {
   ChatRoomPane,
@@ -53,6 +54,20 @@ function useIsDesktop(breakpoint = 960): boolean {
 type Screen = 'loading' | 'onboarding' | 'setup' | 'auth' | 'main';
 const DRAFT_PREFIX = 'chat_draft_v1:';
 const PENDING_INVITE_KEY = 'chat_pending_invite_uid';
+const APP_VERSION = '1.4.1';
+
+function shouldShowLandingInitially(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (isNativeAndroid || isDemoMode()) return false;
+  try {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('app') === '1' || url.searchParams.has('invite')) return false;
+    if (url.hash && (url.hash.includes('access_token=') || url.hash.includes('type=recovery') || url.hash.startsWith('#app'))) return false;
+  } catch {
+    // ignore URL parse issues
+  }
+  return true;
+}
 
 function captureUrlLaunchParams(): { pendingInvite?: string; isRecovery?: boolean } {
   try {
@@ -108,6 +123,7 @@ interface PromptConfig {
 
 export function App() {
   const [screen, setScreen] = useState<Screen>('loading');
+  const [showLanding, setShowLanding] = useState<boolean>(shouldShowLandingInitially);
   const [backend, setBackend] = useState<ChatBackend | null>(null);
   const [config, setConfig] = useState<SupabaseConfig | null>(null);
   const [myProfile, setMyProfile] = useState<UserProfile | null>(null);
@@ -998,6 +1014,24 @@ export function App() {
     setScreen('auth');
   };
 
+  const handleEnterFromLanding = useCallback(() => {
+    setShowLanding(false);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('app', '1');
+      window.history.replaceState(window.history.state, '', url.toString());
+    } catch { /* ignore */ }
+  }, []);
+
+  const handleBackToLanding = useCallback(() => {
+    setShowLanding(true);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('app');
+      window.history.replaceState(window.history.state, '', url.toString());
+    } catch { /* ignore */ }
+  }, []);
+
   const openConfigScreen = () => {
     setDemoMode(false);
     setScreen('setup');
@@ -1022,8 +1056,12 @@ export function App() {
     [conversations],
   );
   useEffect(() => {
+    if (screen !== 'main') {
+      document.title = 'Chat · 聊得简单，也聊得高级';
+      return;
+    }
     document.title = totalUnread > 0 ? `(${totalUnread > 99 ? '99+' : totalUnread}) Chat` : 'Chat';
-  }, [totalUnread]);
+  }, [totalUnread, screen]);
 
   // Desktop auto-open lobby / most relevant conversation
   useEffect(() => {
@@ -1104,12 +1142,21 @@ export function App() {
   }
 
   if (screen === 'auth' && backend) {
+    if (showLanding && !isNativeAndroid && backend.mode !== 'demo') {
+      return (
+        <>
+          <LandingPage appVersion={APP_VERSION} onEnterApp={handleEnterFromLanding} />
+          {toast && <Toast msg={toast} />}
+        </>
+      );
+    }
     return (
       <>
         <AuthPage
           backend={backend}
           onAuthed={async () => { await setupBackendSession(backend).catch((e) => showToast(e?.message || '初始化失败，请确认已运行建表 SQL')); if (backendRef.current) applyPendingInviteIfNeeded(backendRef.current).catch(() => undefined); }}
           onOpenConfig={openConfigScreen}
+          onBackHome={!isNativeAndroid && backend.mode !== 'demo' ? handleBackToLanding : undefined}
         />
         {toast && <Toast msg={toast} />}
       </>

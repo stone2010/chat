@@ -1557,7 +1557,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
               className="flex w-full items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
             >
               <span className="text-[15px] font-medium text-md-on-surface">关于</span>
-              <span className="text-[13px] text-md-secondary">v1.4.0</span>
+              <span className="text-[13px] text-md-secondary">v1.4.1</span>
             </a>
           </div>
         </details>

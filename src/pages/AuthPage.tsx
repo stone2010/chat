@@ -6,13 +6,14 @@ interface Props {
   backend: ChatBackend;
   onAuthed: () => void;
   onOpenConfig: () => void;
+  onBackHome?: () => void;
 }
 
 type AuthMode = 'login' | 'register' | 'verify' | 'forgot' | 'forgot_reset';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig }) => {
+export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onBackHome }) => {
   const [mode, setMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -174,6 +175,18 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig }) =
   return (
     <div className="h-full w-full overflow-y-auto bg-md-bg pt-safe">
       <div className="mx-auto flex min-h-full w-full max-w-[420px] flex-col justify-center px-4 py-8">
+        {onBackHome && (
+          <div className="mb-3 flex justify-start">
+            <button
+              type="button"
+              data-testid="auth-back-home"
+              onClick={onBackHome}
+              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-md-card px-3.5 text-[13px] font-medium text-md-secondary shadow-sm ring-1 ring-md-outline-variant transition hover:text-md-on-surface"
+            >
+              <span aria-hidden="true">←</span> 返回首页
+            </button>
+          </div>
+        )}
         <div className="rounded-3xl border border-md-outline-variant bg-md-card p-6 shadow-[0_1px_3px_rgba(0,0,0,0.04)] sm:p-8">
           <div className="flex items-center gap-3">
             <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-md-primary-bg text-md-on-primary">

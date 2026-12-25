@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import type { GithubSnapshot, UserProfile } from '../lib/types';
 
 export const GitHubMark: React.FC<{ size?: number; className?: string }> = ({ size = 18, className = '' }) => (
@@ -17,8 +17,10 @@ function activityLevel(v: number, max: number): string {
 }
 
 export const GithubCard: React.FC<{ profile: UserProfile; compact?: boolean }> = ({ profile, compact }) => {
+  const [avatarErrSrc, setAvatarErrSrc] = useState<string | null>(null);
   const data: GithubSnapshot | null | undefined = profile.github_data;
   if (!data) return null;
+  const avatarSrc = data.avatar_url || profile.avatar_url || '';
 
   const activity = data.activity || [];
   const maxAct = Math.max(1, ...activity);
@@ -56,7 +58,11 @@ export const GithubCard: React.FC<{ profile: UserProfile; compact?: boolean }> =
       <div className={compact ? 'p-3.5' : 'p-4'}>
         {/* Identity */}
         <div className="flex items-center gap-3">
-          <img src={data.avatar_url || profile.avatar_url || ''} alt="" className="h-10 w-10 shrink-0 rounded-full border border-[#30363d] bg-[#161b22]" />
+          {avatarSrc && avatarErrSrc !== avatarSrc ? (
+            <img src={avatarSrc} alt="" onError={() => setAvatarErrSrc(avatarSrc)} className="h-10 w-10 shrink-0 rounded-full border border-[#30363d] bg-[#161b22] object-cover" />
+          ) : (
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[#30363d] bg-[#161b22] text-[#c9d1d9]"><GitHubMark size={22} /></div>
+          )}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <span className="truncate text-[14px] font-semibold text-[#f0f6fc]">{data.name || profile.github_login}</span>
