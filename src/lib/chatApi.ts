@@ -757,6 +757,13 @@ export class SupabaseBackend implements ChatBackend {
   }
 
   async updateConversationSettings(conversationId: string, patch: ConversationSettingsPatch): Promise<void> {
+    // 清除会话使用数据库服务端 now()，避免与消息 created_at 存在客户端时钟差
+    if (patch.clearedAt) {
+      await this.ensureUser();
+      const { error: rpcErr } = await this.client.rpc('chat_clear_conversation', { conv_id: conversationId });
+      if (!rpcErr) return;
+      console.warn('chat_clear_conversation rpc fallback', rpcErr.message);
+    }
     const uid = await this.ensureUser();
     const row: Record<string, unknown> = {};
     if (patch.pinned !== undefined) row.pinned = patch.pinned;

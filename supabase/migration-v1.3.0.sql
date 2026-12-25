@@ -287,3 +287,21 @@ create policy "chat_uploads_owner_update" on storage.objects
 drop policy if exists "chat_uploads_owner_delete" on storage.objects;
 create policy "chat_uploads_owner_delete" on storage.objects
   for delete to authenticated using (bucket_id = 'chat-uploads' and owner = auth.uid());
+
+-- 服务端时钟清除会话（避免客户端时钟与服务器消息时间偏差）
+
+create or replace function public.chat_clear_conversation(conv_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.chat_conversation_members
+     set cleared_at = now(), last_read_at = now()
+   where conversation_id = conv_id and user_id = auth.uid();
+end;
+$$;
+revoke all on function public.chat_clear_conversation(uuid) from public;
+grant execute on function public.chat_clear_conversation(uuid) to authenticated;
+
