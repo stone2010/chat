@@ -247,7 +247,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
 
   const doSend = useCallback(async () => {
     const text = draft.trim();
-    if (!text || sending || !activeConversation) return;
+    if (!text || !activeConversation) return;
     setDraftMap((m) => ({ ...m, [draftKey]: '' }));
     onDraftChange(activeConversation.id, '');
     setSending(true);

@@ -222,7 +222,25 @@ export function App() {
     if (!b) return;
     try {
       const msgs = await b.loadMessages(convId);
-      if (activeConvRef.current === convId) setMessages(msgs);
+      // 与本地已有消息合并去重（避免加载途中 Realtime 收到的新消息被旧快照覆盖）
+      if (activeConvRef.current === convId) {
+        setMessages((prev) => {
+          const map = new Map<string, MessageItem>();
+          for (const m of prev) {
+            if (m.conversation_id === convId) map.set(m.id, m);
+          }
+          for (const m of msgs) {
+            const local = map.get(m.id);
+            map.set(
+              m.id,
+              local
+                ? { ...m, reactions: m.reactions?.length ? m.reactions : local.reactions, reply_to: m.reply_to || local.reply_to }
+                : m,
+            );
+          }
+          return Array.from(map.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
+        });
+      }
       if (mark) {
         const maxMsgMs = msgs.reduce((acc, m) => Math.max(acc, new Date(m.created_at).getTime()), 0);
         markReadLocally(convId, maxMsgMs + 1);
@@ -248,13 +266,7 @@ export function App() {
     setActiveConvId(convId);
     setTab('chats');
     markReadLocally(convId);
-    await loadActiveMessages(convId, false);
-    const msgs = await b.loadMessages(convId).catch(() => []);
-    if (activeConvRef.current === convId && msgs.length > 0) {
-      const maxMsgMs = msgs.reduce((acc, m) => Math.max(acc, new Date(m.created_at).getTime()), 0);
-      markReadLocally(convId, maxMsgMs + 1);
-    }
-    await b.markRead(convId).catch(() => undefined);
+    await loadActiveMessages(convId, true);
     await refreshConversations();
   }, [refreshConversations, markReadLocally, loadActiveMessages]);
 
@@ -317,7 +329,7 @@ export function App() {
       onMessage: (msg) => {
         const myId = backend.getCurrentUserId();
         if (msg.conversation_id === activeConvRef.current) {
-          setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+          setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg].sort((a, b) => a.created_at.localeCompare(b.created_at))));
           if (!document.hidden) {
             markReadLocally(msg.conversation_id, msg.created_at ? new Date(msg.created_at).getTime() + 1 : 0);
             backend.markRead(msg.conversation_id).then(() => refreshConversations()).catch(() => undefined);
@@ -362,9 +374,32 @@ export function App() {
       },
       onDirectoryChange: () => scheduleConversationsRefresh(),
       onPresenceChange: (ids) => setOnlineIds(ids),
+      onSubscribed: () => {
+        // WebSocket 订阅就绪后补拉一次当前会话，覆盖订阅握手期间漏掉的消息
+        const cid = activeConvRef.current;
+        if (cid) loadActiveMessages(cid, false);
+        refreshConversations();
+      },
     });
     return unsubscribe;
-  }, [screen, backend, refreshConversations, scheduleConversationsRefresh, markReadLocally, refreshFriends]);
+  }, [screen, backend, refreshConversations, scheduleConversationsRefresh, markReadLocally, refreshFriends, loadActiveMessages]);
+
+  // 兜底轮询与回前台补拉：即使 Realtime 偶发断线或事件丢失，也能自动补齐
+  useEffect(() => {
+    if (screen !== 'main' || !activeConvId) return;
+    const sync = () => {
+      if (!document.hidden && activeConvRef.current === activeConvId) loadActiveMessages(activeConvId, false);
+    };
+    const timer = window.setInterval(sync, 15000);
+    const onVis = () => {
+      if (!document.hidden) sync();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [screen, activeConvId, loadActiveMessages]);
 
   // Active conversation members (used by group panel, profile cards, invite modal)
   useEffect(() => {
@@ -476,9 +511,9 @@ export function App() {
     if (!backend || !activeConvId) return;
     try {
       const msg = await backend.sendMessage(activeConvId, content, replyToId);
-      setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+      setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg].sort((a, b) => a.created_at.localeCompare(b.created_at))));
       handleDraftSave(activeConvId, '');
-      await refreshConversations();
+      refreshConversations().catch(() => undefined);
     } catch (e: any) {
       showToast(e?.message || '发送失败，请检查网络连接');
       throw e;
@@ -489,8 +524,8 @@ export function App() {
     if (!backend || !activeConvId) return;
     try {
       const msg = await backend.sendAttachment(activeConvId, file, kind, replyToId);
-      setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
-      await refreshConversations();
+      setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg].sort((a, b) => a.created_at.localeCompare(b.created_at))));
+      refreshConversations().catch(() => undefined);
       showToast(kind === 'image' ? '图片已发送' : '文件已发送');
     } catch (e: any) {
       showToast(e?.message || '文件发送失败');

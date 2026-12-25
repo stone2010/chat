@@ -28,6 +28,7 @@ export interface BackendCallbacks {
   onGroupEvent?: () => void;
   onDirectoryChange: () => void;
   onPresenceChange: (onlineIds: Set<string>) => void;
+  onSubscribed?: () => void;
 }
 
 export interface ConversationSettingsPatch {
@@ -602,16 +603,21 @@ export class SupabaseBackend implements ChatBackend {
       .select('id, conversation_id, sender_id, content, created_at, msg_type, attachment_url, attachment_name, attachment_size, reply_to_id, recalled')
       .single();
     if (error) throw new Error(error.message);
-    await this.markRead(conversationId);
     const row = data as MessageItem;
+    // markRead 与引用预览并行执行，避免串行多一次跨洲往返拖慢发送
+    const [, previewRes] = await Promise.all([
+      this.markRead(conversationId).catch(() => undefined),
+      row.reply_to_id
+        ? this.client
+            .from('chat_messages')
+            .select('id, sender_id, content, msg_type, recalled')
+            .eq('id', row.reply_to_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+    ]);
     let replyPreview: ReplyPreview | null = null;
-    if (row.reply_to_id) {
-      const { data: rp } = await this.client
-        .from('chat_messages')
-        .select('id, sender_id, content, msg_type, recalled')
-        .eq('id', row.reply_to_id)
-        .maybeSingle();
-      if (rp) replyPreview = toReplyPreview(rp, (id) => this.displayNameOf(id));
+    if (previewRes.data) {
+      replyPreview = toReplyPreview(previewRes.data as { id: string; sender_id: string; content: string; msg_type?: string | null; recalled?: boolean }, (id) => this.displayNameOf(id));
     }
     return {
       ...row,
@@ -884,6 +890,7 @@ export class SupabaseBackend implements ChatBackend {
         .subscribe((status) => {
           if (status === 'SUBSCRIBED' && uid && channel) {
             channel.track({ online_at: new Date().toISOString() }).catch(() => undefined);
+            cb.onSubscribed?.();
           }
         });
     };

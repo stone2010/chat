@@ -590,7 +590,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
 
   const doSend = async () => {
     const text = draft.trim();
-    if (!text || sending) return;
+    if (!text) return;
     setDraftMap((m) => ({ ...m, [draftKey]: '' }));
     onDraftChange(conversation.id, '');
     setSending(true);
