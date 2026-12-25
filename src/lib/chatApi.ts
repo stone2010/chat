@@ -371,79 +371,60 @@ export class SupabaseBackend implements ChatBackend {
   }
 
   async loadConversations(): Promise<ConversationItem[]> {
-    const uid = await this.ensureUser();
-    const [profileMap, membershipRes] = await Promise.all([
-      this.refreshProfiles(),
-      this.client
-        .from('chat_conversation_members')
-        .select('conversation_id, last_read_at, pinned, muted, cleared_at')
-        .eq('user_id', uid),
-    ]);
-
-    const { data: myMemberships, error: mErr } = membershipRes;
-    if (mErr) throw new Error(mErr.message);
-
-    const myMap = new Map<string, { lastReadAt: string; pinned: boolean; muted: boolean; clearedAt: string | null }>();
-    let convIds: string[] = [];
-    const applyRows = (rows: any[]) => {
-      for (const row of rows) {
-        myMap.set(row.conversation_id, {
-          lastReadAt: row.last_read_at,
-          pinned: !!row.pinned,
-          muted: !!row.muted,
-          clearedAt: row.cleared_at || null,
-        });
-      }
-      convIds = Array.from(myMap.keys());
+    // 轻量同步：单次 RPC 在服务端只回传未隐藏会话的元数据 + 最后一条预览 + 未读数（几百字节级）
+    await this.ensureUser();
+    const fetchRpc = async () => {
+      const { data, error } = await this.client.rpc('chat_sync_conversations');
+      if (error) throw new Error(error.message);
+      return (Array.isArray(data) ? data : []) as Array<{
+        id: string;
+        type: string;
+        name: string | null;
+        created_at: string;
+        owner_id: string | null;
+        announcement: string | null;
+        last_read_at: string | null;
+        pinned: boolean;
+        muted: boolean;
+        cleared_at: string | null;
+        peer_id: string | null;
+        member_count: number;
+        unread_count: number;
+        last_message: {
+          content: string;
+          sender_id: string;
+          created_at: string;
+          recalled: boolean;
+          msg_type: string | null;
+          attachment_name: string | null;
+        } | null;
+      }>;
     };
-    applyRows(myMemberships || []);
-    if (convIds.length === 0) {
-      await this.ensureLobbyJoined();
-      const { data: retried } = await this.client
+    let rows = await fetchRpc();
+    if (rows.length === 0) {
+      // 仅当用户确实没有任何群成员关系时（如新注册账号）补加公共大厅并重试一次
+      const { data: mCheck } = await this.client
         .from('chat_conversation_members')
-        .select('conversation_id, last_read_at, pinned, muted, cleared_at')
-        .eq('user_id', uid);
-      applyRows(retried || []);
-    }
-    if (convIds.length === 0) return [];
-
-    const [{ data: convs }, { data: allMembers }, { data: recentMsgs }] = await Promise.all([
-      this.client.from('chat_conversations').select('id, type, name, created_at, owner_id, announcement').in('id', convIds),
-      this.client.from('chat_conversation_members').select('conversation_id, user_id').in('conversation_id', convIds),
-      this.client
-        .from('chat_messages')
-        .select('id, conversation_id, sender_id, content, created_at, msg_type, attachment_name, recalled')
-        .in('conversation_id', convIds)
-        .order('created_at', { ascending: false })
-        .limit(1000),
-    ]);
-
-    const membersByConv = new Map<string, string[]>();
-    for (const m of allMembers || []) {
-      const arr = membersByConv.get(m.conversation_id) || [];
-      arr.push(m.user_id);
-      membersByConv.set(m.conversation_id, arr);
-    }
-
-    const lastMsgMap = new Map<string, MessageItem>();
-    const unreadMap = new Map<string, number>();
-    for (const m of (recentMsgs || []) as MessageItem[]) {
-      const meta = myMap.get(m.conversation_id);
-      const clearedMs = meta?.clearedAt ? new Date(meta.clearedAt).getTime() : 0;
-      if (new Date(m.created_at).getTime() <= clearedMs) continue;
-      if (!lastMsgMap.has(m.conversation_id)) lastMsgMap.set(m.conversation_id, m);
-      const lastRead = new Date(meta?.lastReadAt || 0).getTime();
-      if (m.sender_id !== uid && !m.recalled && new Date(m.created_at).getTime() > lastRead) {
-        unreadMap.set(m.conversation_id, (unreadMap.get(m.conversation_id) || 0) + 1);
+        .select('conversation_id')
+        .eq('user_id', this.userId || '')
+        .limit(1);
+      if (!mCheck || mCheck.length === 0) {
+        await this.ensureLobbyJoined();
+        rows = await fetchRpc();
       }
+      if (rows.length === 0) return [];
     }
 
-    const items: ConversationItem[] = [];
-    for (const c of convs || []) {
-      const meta = myMap.get(c.id)!;
-      const last = lastMsgMap.get(c.id);
-      // 「删除会话」语义：删除后若暂无新消息（公共大厅除外），先从列表隐藏，新消息到达自动恢复
-      if (meta.clearedAt && !last && c.id !== LOBBY_ID) continue;
+    // 资料缓存已有则直接用缓存；只在出现未缓存的对方/发送者资料时才补拉一次全量资料
+    let needRefreshProfiles = this.profilesCache.size === 0;
+    for (const r of rows) {
+      if (r.peer_id && !this.profilesCache.has(r.peer_id)) needRefreshProfiles = true;
+      if (r.last_message?.sender_id && !this.profilesCache.has(r.last_message.sender_id)) needRefreshProfiles = true;
+    }
+    const profileMap = needRefreshProfiles ? await this.refreshProfiles() : this.profilesCache;
+
+    const items: ConversationItem[] = rows.map((r) => {
+      const last = r.last_message;
       const lastMessage = last
         ? {
             content: last.recalled ? '' : last.content,
@@ -451,44 +432,43 @@ export class SupabaseBackend implements ChatBackend {
             sender_name: this.displayNameOf(last.sender_id),
             created_at: last.created_at,
             recalled: !!last.recalled,
-            msg_type: last.msg_type || 'text',
+            msg_type: (last.msg_type as MessageType) || 'text',
             attachment_name: last.attachment_name || null,
           }
         : undefined;
       const common = {
-        id: c.id,
-        unreadCount: unreadMap.get(c.id) || 0,
-        lastReadAt: meta.lastReadAt || new Date(0).toISOString(),
-        updatedAt: last?.created_at || c.created_at,
+        id: r.id,
+        unreadCount: r.unread_count || 0,
+        lastReadAt: r.last_read_at || new Date(0).toISOString(),
+        updatedAt: last?.created_at || r.created_at,
         lastMessage,
-        pinned: meta.pinned,
-        muted: meta.muted,
-        clearedAt: meta.clearedAt,
+        pinned: !!r.pinned,
+        muted: !!r.muted,
+        clearedAt: r.cleared_at || null,
       };
-      if (c.type === 'direct') {
-        const peerId = (membersByConv.get(c.id) || []).find((id) => id !== uid);
+      if (r.type === 'direct') {
+        const peerId = r.peer_id || undefined;
         const peer = peerId ? profileMap.get(peerId) : undefined;
-        items.push({
+        return {
           ...common,
-          type: 'direct',
+          type: 'direct' as const,
           name: (peerId && this.remarksCache[peerId]) || peer?.username || '好友',
           peerUsername: peer?.username,
           avatarColor: peer?.avatar_color || '#0B57D0',
           avatarUrl: peer?.avatar_url || null,
           peerId,
-        });
-      } else {
-        items.push({
-          ...common,
-          type: 'group',
-          name: c.name || '群聊',
-          avatarColor: '#0B57D0',
-          memberCount: (membersByConv.get(c.id) || []).length,
-          ownerId: c.owner_id || null,
-          announcement: c.announcement || '',
-        });
+        };
       }
-    }
+      return {
+        ...common,
+        type: 'group' as const,
+        name: r.name || '群聊',
+        avatarColor: '#0B57D0',
+        memberCount: r.member_count || 0,
+        ownerId: r.owner_id || null,
+        announcement: r.announcement || '',
+      };
+    });
 
     items.sort((a, b) => {
       const pinDiff = Number(!!b.pinned) - Number(!!a.pinned);
@@ -905,8 +885,9 @@ export class SupabaseBackend implements ChatBackend {
         .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_conversations' }, () => {
           cb.onGroupEvent?.();
         })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_conversation_members' }, () => {
-          cb.onGroupEvent?.();
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_conversation_members' }, (payload) => {
+          // 仅在拉人/退群等成员增减时刷新；已读/置顶/免打扰的 UPDATE 本地已乐观处理，避免自激拉取
+          if (payload.eventType === 'INSERT' || payload.eventType === 'DELETE') cb.onGroupEvent?.();
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_profiles' }, () => {
           this.refreshProfiles().then(() => cb.onDirectoryChange());

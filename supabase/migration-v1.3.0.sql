@@ -305,3 +305,76 @@ $$;
 revoke all on function public.chat_clear_conversation(uuid) from public;
 grant execute on function public.chat_clear_conversation(uuid) to authenticated;
 
+
+
+-- 轻量会话列表同步：服务端聚合元数据、最后一条预览与未读数，避免拉取上千条完整消息
+create or replace function public.chat_sync_conversations()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $fn$
+declare
+  uid uuid := auth.uid();
+begin
+  if uid is null then
+    raise exception 'not authenticated';
+  end if;
+
+  return coalesce((
+    select jsonb_agg(obj)
+    from (
+      select jsonb_build_object(
+        'id', c.id,
+        'type', c.type,
+        'name', c.name,
+        'created_at', c.created_at,
+        'owner_id', c.owner_id,
+        'announcement', coalesce(c.announcement, ''),
+        'last_read_at', m.last_read_at,
+        'pinned', coalesce(m.pinned, false),
+        'muted', coalesce(m.muted, false),
+        'cleared_at', m.cleared_at,
+        'peer_id', case when c.type = 'direct' then (
+            select x.user_id from public.chat_conversation_members x
+            where x.conversation_id = c.id and x.user_id <> uid limit 1
+          ) else null end,
+        'member_count', case when c.type = 'group' then (
+            select count(*)::int from public.chat_conversation_members x
+            where x.conversation_id = c.id
+          ) else 0 end,
+        'unread_count', (
+            select count(*)::int from public.chat_messages um
+            where um.conversation_id = c.id
+              and um.sender_id <> uid
+              and um.recalled = false
+              and um.created_at > greatest(coalesce(m.last_read_at, '-infinity'::timestamptz), coalesce(m.cleared_at, '-infinity'::timestamptz))
+        ),
+        'last_message', case when lm.id is null then null else jsonb_build_object(
+            'content', case when lm.recalled then '' else left(lm.content, 120) end,
+            'sender_id', lm.sender_id,
+            'created_at', lm.created_at,
+            'recalled', lm.recalled,
+            'msg_type', coalesce(lm.msg_type, 'text'),
+            'attachment_name', lm.attachment_name
+          ) end
+      ) as obj
+      from public.chat_conversation_members m
+      join public.chat_conversations c on c.id = m.conversation_id
+      left join lateral (
+        select lm0.id, lm0.content, lm0.sender_id, lm0.created_at, lm0.msg_type, lm0.attachment_name, lm0.recalled
+        from public.chat_messages lm0
+        where lm0.conversation_id = c.id
+          and lm0.created_at > coalesce(m.cleared_at, '-infinity'::timestamptz)
+        order by lm0.created_at desc
+        limit 1
+      ) lm on true
+      where m.user_id = uid
+        and not (m.cleared_at is not null and lm.id is null and c.id <> '10000000-0000-0000-0000-000000000001'::uuid)
+    ) t
+  ), '[]'::jsonb);
+end;
+$fn$;
+revoke all on function public.chat_sync_conversations() from public;
+grant execute on function public.chat_sync_conversations() to authenticated;
+

@@ -258,10 +258,10 @@ export function App() {
   const scheduleConversationsRefresh = useCallback(() => {
     window.clearTimeout(convRefreshTimerRef.current);
     convRefreshTimerRef.current = window.setTimeout(() => {
+      // 资料表变更已由 chat_profiles Realtime 事件驱动刷新，普通收发消息不再拉全量用户资料
       refreshConversations();
-      refreshProfiles();
     }, 200);
-  }, [refreshConversations, refreshProfiles]);
+  }, [refreshConversations]);
 
   const openConversationById = useCallback(async (convId: string) => {
     const b = backendRef.current;
@@ -336,7 +336,8 @@ export function App() {
           setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg].sort((a, b) => a.created_at.localeCompare(b.created_at))));
           if (!document.hidden) {
             markReadLocally(msg.conversation_id, msg.created_at ? new Date(msg.created_at).getTime() + 1 : 0);
-            backend.markRead(msg.conversation_id).then(() => refreshConversations()).catch(() => undefined);
+            // 后台标记已读即可，列表刷新统一走下方 200ms 防抖，避免每条消息触发两次列表同步
+            backend.markRead(msg.conversation_id).catch(() => undefined);
           }
         }
         const conv = convsRef.current.find((c) => c.id === msg.conversation_id);
@@ -524,7 +525,7 @@ export function App() {
       const msg = await backend.sendMessage(activeConvId, content, replyToId);
       setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg].sort((a, b) => a.created_at.localeCompare(b.created_at))));
       handleDraftSave(activeConvId, '');
-      refreshConversations().catch(() => undefined);
+      scheduleConversationsRefresh();
     } catch (e: any) {
       showToast(e?.message || '发送失败，请检查网络连接');
       throw e;
@@ -536,7 +537,7 @@ export function App() {
     try {
       const msg = await backend.sendAttachment(activeConvId, file, kind, replyToId);
       setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg].sort((a, b) => a.created_at.localeCompare(b.created_at))));
-      refreshConversations().catch(() => undefined);
+      scheduleConversationsRefresh();
       showToast(kind === 'image' ? '图片已发送' : '文件已发送');
     } catch (e: any) {
       showToast(e?.message || '文件发送失败');
