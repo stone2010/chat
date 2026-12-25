@@ -177,20 +177,24 @@ export function App() {
   }, []);
 
   const convRetryTimerRef = useRef<number | undefined>(undefined);
+  const convLoadSeqRef = useRef(0);
 
   const refreshConversations = useCallback(async () => {
     const b = backendRef.current;
     if (!b || screenRef.current !== 'main') return;
+    const seq = ++convLoadSeqRef.current;
     try {
       const list = await b.loadConversations();
-      setConversations(applyLocalReadFloor(list));
+      if (seq === convLoadSeqRef.current) setConversations(applyLocalReadFloor(list));
     } catch (e) {
       console.warn('refreshConversations', e);
       window.clearTimeout(convRetryTimerRef.current);
       convRetryTimerRef.current = window.setTimeout(() => {
         const b2 = backendRef.current;
         if (!b2 || screenRef.current !== 'main') return;
-        b2.loadConversations().then((list) => setConversations(applyLocalReadFloor(list))).catch(() => undefined);
+        b2.loadConversations().then((list) => {
+          if (seq === convLoadSeqRef.current) setConversations(applyLocalReadFloor(list));
+        }).catch(() => undefined);
       }, 2500);
     }
   }, [applyLocalReadFloor]);
@@ -597,6 +601,7 @@ export function App() {
     try {
       if (action === 'pin') {
         const nextPinned = !conv.pinned;
+        convLoadSeqRef.current += 1;
         setConversations((prev) => prev.map((c) => (c.id === conv.id ? { ...c, pinned: nextPinned } : c)));
         try {
           await backend.updateConversationSettings(conv.id, { pinned: nextPinned });
@@ -607,6 +612,7 @@ export function App() {
         showToast(nextPinned ? '已置顶会话' : '已取消置顶');
       } else if (action === 'mute') {
         const nextMuted = !conv.muted;
+        convLoadSeqRef.current += 1;
         setConversations((prev) => prev.map((c) => (c.id === conv.id ? { ...c, muted: nextMuted } : c)));
         try {
           await backend.updateConversationSettings(conv.id, { muted: nextMuted });
@@ -635,7 +641,8 @@ export function App() {
         return;
       } else if (action === 'delete') {
         if (!window.confirm('确定删除该会话吗？\n\n只会从你的列表中移除，不会删除对方的聊天记录；对方再发新消息时会话会重新出现。')) return;
-        // 乐观移除：立即从本地列表隐藏该会话，后台写库与刷新
+        // 乐观移除：立即从本地列表隐藏该会话，并使所有在途的旧会话列表请求失效
+        convLoadSeqRef.current += 1;
         setConversations((prev) => prev.filter((c) => c.id !== conv.id));
         await backend.updateConversationSettings(conv.id, { clearedAt: new Date().toISOString() });
         if (activeConvId === conv.id) {
