@@ -3,7 +3,7 @@
 简洁高级风格的实时聊天应用，一套 React + Capacitor 代码同时支持 **Android 原生 APK** 与 **GitHub Pages 网页端**，后端基于 **Supabase**（Postgres + Realtime 实时订阅 + Auth 认证）。
 
 - 网页版在线地址：**https://stone2010.github.io/chat/**
-- Android APK 下载：**https://github.com/stone2010/chat/releases/latest/download/Chat.apk**
+- Android APK 下载：**https://stone2010.github.io/chat/Chat.apk**
 
 ## 核心特性
 
@@ -60,4 +60,10 @@ cd android
 
 构建产物位于 `android/app/build/outputs/apk/release/app-release.apk`。
 
-网页端部署：GitHub Actions 会在每次推送到 `main` 分支时自动构建 `dist` 并发布到 `gh-pages` 分支（GitHub Pages 源分支保持 `gh-pages` 根目录即可）。
+网页端部署：GitHub Pages 源分支已设置为 `gh-pages` 根目录。修改代码后执行下面命令即可一键发布更新：
+
+```bash
+npm run deploy:web
+```
+
+如需在 GitHub Actions 中自动构建部署，可在仓库 Settings → Secrets 中添加 `VITE_SUPABASE_URL` 与 `VITE_SUPABASE_ANON_KEY`（用于预填 Supabase 连接配置）。

@@ -99,7 +99,7 @@ export const SupabaseSetupPage: React.FC<Props> = ({ initialConfig, onConnected,
             ))}
           </div>
           <a
-            href="https://github.com/stone2010/chat/releases/latest/download/Chat.apk"
+            href="https://stone2010.github.io/chat/Chat.apk"
             target="_blank"
             rel="noreferrer"
             className="mt-10 inline-flex items-center gap-2 rounded-2xl bg-[#18181B] px-5 py-3 text-xs font-semibold text-white transition hover:opacity-90 dark:bg-white dark:text-black"

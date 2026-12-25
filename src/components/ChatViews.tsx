@@ -579,6 +579,22 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
             <ChevronRight size={16} className="text-tertiary" />
           </a>
 
+          <a
+            href="https://stone2010.github.io/chat/Chat.apk"
+            target="_blank"
+            rel="noreferrer"
+            className="flex w-full items-center justify-between rounded-2xl px-3 py-3 text-left transition hover:bg-surface-2"
+          >
+            <div className="flex items-center gap-3">
+              <Plus size={17} className="text-secondary" />
+              <div>
+                <div className="text-sm font-medium text-primary">下载 Android 手机客户端</div>
+                <div className="text-[11px] text-tertiary">支持自启动与后台保活，体验更佳</div>
+              </div>
+            </div>
+            <ExternalLink size={15} className="text-tertiary" />
+          </a>
+
           {!isDemo && (
             <button
               onClick={onSignOut}
