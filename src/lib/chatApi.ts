@@ -440,12 +440,12 @@ export class DemoBackend implements ChatBackend {
 
   private seed(): DemoState {
     const now = Date.now();
-    const me: UserProfile = { id: 'demo-me', username: '我', bio: '保持简洁，保持热爱。', avatar_color: '#2E52FF' };
+    const me: UserProfile = { id: 'demo-me', username: '我', bio: '在忙，留言看到会回', avatar_color: '#2E52FF' };
     const profiles: UserProfile[] = [
       me,
-      { id: 'demo-lin', username: '林知夏', bio: '产品设计师 · 极简主义', avatar_color: '#7C3AED' },
+      { id: 'demo-lin', username: '林知夏', bio: '产品设计师', avatar_color: '#7C3AED' },
       { id: 'demo-chen', username: '陈默', bio: 'Android 工程师', avatar_color: '#059669' },
-      { id: 'demo-su', username: '苏黎', bio: '在路上，记录光影', avatar_color: '#D97706' },
+      { id: 'demo-su', username: '苏黎', bio: '周末爬山去了', avatar_color: '#D97706' },
     ];
     const mkMsg = (cid: string, sid: string, content: string, minsAgo: number): MessageItem => {
       const p = profiles.find((x) => x.id === sid)!;
@@ -468,11 +468,11 @@ export class DemoBackend implements ChatBackend {
         { id: 'demo-direct-chen', type: 'direct', name: '陈默', avatarColor: '#059669', peerId: 'demo-chen', memberIds: ['demo-me', 'demo-chen'] },
       ],
       messages: [
-        mkMsg('demo-lobby', 'demo-lin', '欢迎来到 Chat 公共大厅 👋 这里的界面走的是极简高级路线。', 65),
-        mkMsg('demo-lobby', 'demo-chen', '后端接入 Supabase Realtime，网页端部署在 GitHub Pages。', 58),
-        mkMsg('demo-lobby', 'demo-lin', 'Android 端还内置了自启动、电池白名单和前台保活服务。', 52),
-        mkMsg('demo-direct-lin', 'demo-lin', '晚上好呀，新的界面稿我放在这边了，有空看看～', 30),
-        mkMsg('demo-direct-chen', 'demo-chen', '保活引导页做得挺像 QQ 的，一键跳自启动设置很方便。', 120),
+        mkMsg('demo-lobby', 'demo-lin', '欢迎来到公共大厅，这里可以和大家一起聊。', 65),
+        mkMsg('demo-lobby', 'demo-chen', '消息走的是 Supabase 实时同步，网页和安卓端都能用。', 58),
+        mkMsg('demo-lobby', 'demo-lin', '安卓端第一次打开记得把自启动和电池白名单开一下。', 52),
+        mkMsg('demo-direct-lin', 'demo-lin', '晚上好，新的界面稿我整理好了，你有空看看。', 30),
+        mkMsg('demo-direct-chen', 'demo-chen', '保活引导页可以一键跳自启动设置，还挺方便。', 120),
       ],
       lastRead: { 'demo-lobby': new Date(now - 50 * 60000).toISOString(), 'demo-direct-chen': new Date(now - 180 * 60000).toISOString() },
     };
@@ -565,12 +565,12 @@ export class DemoBackend implements ChatBackend {
     const pool = this.state.profiles.filter((p) => p.id !== this.state.me.id && (conv.type === 'direct' ? p.id === conv.peerId : this.onlineIds.has(p.id)));
     const sender = pool[0] || this.state.profiles[1];
     const text = userText.trim();
-    let reply = '收到！这条回复来自演示模式，配置 Supabase 后就能和真实好友实时聊天啦。';
-    if (/你好|hi|hello|在吗/i.test(text)) reply = `你好呀，我是${sender.username}，很高兴见到你 ✨`;
-    else if (/保活|自启动|权限|QQ/.test(text)) reply = '在「我的 → 权限与保活」里可以随时检查自启动、电池白名单和前台保活状态哦。';
-    else if (/supabase|后端|数据库/i.test(text)) reply = 'Supabase 提供 Postgres 数据库 + Realtime 实时推送 + Auth 认证，配置 URL 和 anon key 就能直连。';
-    else if (/谢谢|感谢/.test(text)) reply = '不客气～ 有其他想法随时聊。';
-    else if (conv.type === 'group' && sender.id !== 'demo-lin') reply = '赞同！简洁好用的工具最耐看。';
+    let reply = '收到（演示模式的自动回复）。';
+    if (/你好|hi|hello|在吗/i.test(text)) reply = `你好，我是${sender.username}。`;
+    else if (/保活|自启动|权限|QQ/.test(text)) reply = '在我的页面里可以随时检查自启动和电池白名单状态。';
+    else if (/supabase|后端|数据库/i.test(text)) reply = 'Supabase 自带数据库和实时推送，填上连接信息就能直接用。';
+    else if (/谢谢|感谢/.test(text)) reply = '不客气，有事随时说。';
+    else if (conv.type === 'group' && sender.id !== 'demo-lin') reply = '同意，简单好用最重要。';
 
     const t1 = window.setTimeout(() => {
       this.listeners.forEach((l) => l.onPresenceChange(new Set(this.onlineIds)));

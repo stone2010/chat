@@ -76,7 +76,7 @@ set search_path = public
 as $$
 declare
   uname text;
-  colors text[] := array['#2E52FF', '#7C3AED', '#059669', '#D97706', '#DB2777', '#0891B2', '#DC2626'];
+  colors text[] := array['#5E7A94', '#7B6C87', '#5B8A72', '#AC7A60', '#7C8170', '#4E808A', '#936C78', '#6E7787'];
   pick_color text;
 begin
   uname := coalesce(

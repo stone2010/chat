@@ -69,7 +69,7 @@ export function App() {
       const dark = themeMode === 'dark' || (themeMode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
       document.documentElement.classList.toggle('dark', dark);
       const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', dark ? '#0B0B0D' : '#F4F4F1');
+      if (meta) meta.setAttribute('content', dark ? '#0F0F11' : '#F1F1EF');
     };
     apply();
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -472,7 +472,7 @@ export function App() {
 }
 
 const Toast: React.FC<{ msg: string }> = ({ msg }) => (
-  <div className="animate-fadeUp pointer-events-none fixed top-6 left-1/2 z-50 w-[88%] max-w-sm -translate-x-1/2 rounded-2xl bg-[#18181B]/95 px-4 py-3 text-center text-xs leading-relaxed text-white shadow-xl backdrop-blur dark:bg-white/95 dark:text-black">
+  <div className="animate-fadeUp pointer-events-none fixed top-6 left-1/2 z-50 w-[88%] max-w-sm -translate-x-1/2 rounded-lg bg-black/85 px-3.5 py-2.5 text-center text-xs leading-relaxed text-white dark:bg-white/90 dark:text-black">
     {msg}
   </div>
 );

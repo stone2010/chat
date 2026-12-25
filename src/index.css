@@ -3,30 +3,30 @@
 @tailwind utilities;
 
 :root {
-  --bg: #f4f4f1;
+  --bg: #f1f1ef;
   --surface: #ffffff;
-  --surface-2: #f8f8f6;
-  --surface-hover: #ecece8;
-  --glass: rgba(255, 255, 255, 0.82);
-  --border: rgba(17, 17, 20, 0.07);
-  --border-strong: rgba(17, 17, 20, 0.13);
-  --text: #121214;
-  --text-2: #6b6b74;
-  --text-3: #a1a1aa;
+  --surface-2: #f5f5f3;
+  --surface-hover: #ebebe8;
+  --glass: rgba(255, 255, 255, 0.94);
+  --border: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.14);
+  --text: #18181a;
+  --text-2: #7c7c80;
+  --text-3: #aeaeb2;
   color-scheme: light;
 }
 
 .dark {
-  --bg: #0b0b0d;
-  --surface: #151519;
-  --surface-2: #1c1c22;
-  --surface-hover: #23232b;
-  --glass: rgba(21, 21, 25, 0.82);
-  --border: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --text: #f4f4f6;
-  --text-2: #a1a1aa;
-  --text-3: #686873;
+  --bg: #0f0f11;
+  --surface: #18181c;
+  --surface-2: #212126;
+  --surface-hover: #28282e;
+  --glass: rgba(24, 24, 28, 0.94);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text: #f2f2f4;
+  --text-2: #96969e;
+  --text-3: #63636b;
   color-scheme: dark;
 }
 
@@ -42,10 +42,6 @@ body,
   -moz-osx-font-smoothing: grayscale;
   -webkit-tap-highlight-color: transparent;
   overscroll-behavior: none;
-}
-
-body {
-  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
 .pt-safe {
@@ -69,8 +65,8 @@ body {
 }
 .bg-glass {
   background-color: var(--glass);
-  backdrop-filter: blur(20px) saturate(160%);
-  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
 }
 .border-hairline {
   border-color: var(--border);
@@ -88,20 +84,15 @@ body {
   color: var(--text-3);
 }
 
-/* Subtle scrollbar */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(140, 140, 150, 0.25);
-  border-radius: 99px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(140, 140, 150, 0.45);
+  background: rgba(140, 140, 150, 0.2);
 }
 
 input,

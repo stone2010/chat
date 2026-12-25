@@ -6,16 +6,15 @@ export default {
     extend: {
       colors: {
         brand: {
-          50: '#eef2ff',
-          100: '#e0e7ff',
-          500: '#2e52ff',
-          600: '#2444e8',
-          700: '#1d36c4',
+          50: '#edf5f2',
+          100: '#d7ebe4',
+          500: '#1f7a63',
+          600: '#1a6854',
+          700: '#155345',
         },
       },
       fontFamily: {
         sans: [
-          'Inter',
           '-apple-system',
           'BlinkMacSystemFont',
           '"SF Pro Text"',
@@ -26,23 +25,14 @@ export default {
           'sans-serif',
         ],
       },
-      boxShadow: {
-        soft: '0 8px 30px rgba(17, 24, 39, 0.05)',
-        bubble: '0 1px 2px rgba(16, 24, 40, 0.06)',
-      },
       keyframes: {
-        fadeUp: {
-          '0%': { opacity: '0', transform: 'translateY(10px)' },
-          '100%': { opacity: '1', transform: 'translateY(0)' },
-        },
-        scaleIn: {
-          '0%': { opacity: '0', transform: 'scale(0.96)' },
-          '100%': { opacity: '1', transform: 'scale(1)' },
+        fadeIn: {
+          '0%': { opacity: '0' },
+          '100%': { opacity: '1' },
         },
       },
       animation: {
-        fadeUp: 'fadeUp 0.32s cubic-bezier(0.2, 0.8, 0.2, 1) both',
-        scaleIn: 'scaleIn 0.24s cubic-bezier(0.2, 0.8, 0.2, 1) both',
+        fadeIn: 'fadeIn 0.18s ease-out both',
       },
     },
   },

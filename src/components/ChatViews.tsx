@@ -1,20 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import {
-  ArrowLeft,
-  ChevronRight,
-  Edit3,
-  ExternalLink,
-  LogOut,
-  MessageSquare,
-  Moon,
-  Plus,
-  Search,
-  Send,
-  Settings2,
-  ShieldCheck,
-  Sun,
-  UserPlus,
-} from 'lucide-react';
+import { ChevronLeft, ChevronRight, MessageSquare, Moon, Search, Sun, Users, UserRound } from 'lucide-react';
 import type { ConversationItem, MessageItem, UserProfile } from '../lib/types';
 import type { ChatBackend } from '../lib/chatApi';
 import { Avatar } from './Avatar';
@@ -27,22 +12,27 @@ export function formatListTime(iso?: string): string {
   if (!iso) return '';
   const d = new Date(iso);
   const now = new Date();
-  const sameDay = d.toDateString() === now.toDateString();
   const pad = (n: number) => String(n).padStart(2, '0');
-  if (sameDay) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  const diffDays = Math.floor((new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() - new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) / 86400000);
+  if (d.toDateString() === now.toDateString()) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const diffDays = Math.floor((todayStart - new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) / 86400000);
   if (diffDays === 1) return '昨天';
-  if (diffDays < 7) return `${diffDays}天前`;
-  return `${d.getMonth() + 1}/${d.getDate()}`;
+  if (diffDays < 7) {
+    const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    return weekdays[d.getDay()];
+  }
+  return `${d.getMonth()}/${d.getDate()}`;
 }
 
 export function formatDayLabel(iso: string): string {
   const d = new Date(iso);
   const now = new Date();
-  if (d.toDateString() === now.toDateString()) return '今天';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (d.toDateString() === now.toDateString()) return hm;
   const yest = new Date(now.getTime() - 86400000);
-  if (d.toDateString() === yest.toDateString()) return '昨天';
-  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+  if (d.toDateString() === yest.toDateString()) return `昨天 ${hm}`;
+  return `${d.getMonth()}月${d.getDate()}日 ${hm}`;
 }
 
 function shouldShowTimeSeparator(prev: MessageItem | undefined, cur: MessageItem): boolean {
@@ -64,7 +54,6 @@ interface ConversationsPaneProps {
 export const ConversationsPane: React.FC<ConversationsPaneProps> = ({
   conversations,
   activeConvId,
-  myId,
   isDemo,
   themeMode,
   onToggleTheme,
@@ -77,93 +66,82 @@ export const ConversationsPane: React.FC<ConversationsPaneProps> = ({
       c.name.toLowerCase().includes(query.toLowerCase()) ||
       (c.lastMessage?.content || '').toLowerCase().includes(query.toLowerCase()),
   );
-  const totalUnread = conversations.reduce((acc, c) => acc + c.unreadCount, 0);
 
   return (
     <div className="flex h-full flex-col bg-surface">
-      {/* Header */}
-      <div className="bg-glass sticky top-0 z-10 px-5 pt-safe">
-        <div className="flex items-center justify-between pt-4 pb-3">
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-2xl font-bold tracking-tight text-primary">消息</h1>
-            {totalUnread > 0 && (
-              <span className="rounded-full bg-brand-500 px-2 py-0.5 text-[11px] font-semibold text-white">{totalUnread}</span>
-            )}
+      <div className="sticky top-0 z-10 bg-surface">
+        <div className="flex items-center justify-between px-4 pt-safe">
+          <div className="flex items-center gap-2 pt-4 pb-3">
+            <h1 className="text-[22px] font-semibold tracking-tight text-primary">消息</h1>
+            {isDemo && <span className="text-xs text-tertiary">演示</span>}
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             <button
               onClick={onToggleTheme}
-              title="切换主题"
-              className="flex h-9 w-9 items-center justify-center rounded-full text-secondary transition hover:bg-surface-2 hover:text-primary"
+              title={themeMode === 'dark' ? '切换浅色' : '切换深色'}
+              className="flex h-9 w-9 items-center justify-center text-secondary active:text-primary"
             >
-              {themeMode === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+              {themeMode === 'dark' ? <Sun size={19} strokeWidth={1.8} /> : <Moon size={19} strokeWidth={1.8} />}
             </button>
             <button
               onClick={() => onSwitchTab('contacts')}
-              title="发起聊天"
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-surface-2 text-primary ring-1 ring-[var(--border)] transition active:scale-95"
+              title="通讯录"
+              className="flex h-9 w-9 items-center justify-center text-primary active:text-secondary"
             >
-              <Plus size={19} />
+              <Users size={20} strokeWidth={1.8} />
             </button>
           </div>
         </div>
-        <div className="mb-3 flex items-center gap-2 rounded-2xl bg-surface-2 px-3.5 py-2.5 ring-1 ring-[var(--border)] focus-within:ring-brand-500/40">
-          <Search size={15} className="text-tertiary" />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索联系人或聊天内容"
-            className="w-full bg-transparent text-sm text-primary placeholder:text-tertiary"
-          />
-        </div>
-        {isDemo && (
-          <div className="mb-2 rounded-xl bg-brand-500/8 px-3 py-2 text-[11px] text-brand-600 dark:text-blue-300">
-            当前为 Demo 演示模式 · 发送消息可体验模拟回复与通知
+        <div className="px-4 pb-2.5">
+          <div className="flex h-9 items-center gap-2 rounded-[8px] bg-surface-2 px-3">
+            <Search size={14} className="text-tertiary" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索"
+              className="w-full bg-transparent text-[14px] text-primary placeholder:text-tertiary"
+            />
           </div>
-        )}
+        </div>
+        <div className="border-b border-hairline" />
       </div>
 
-      {/* List */}
-      <div className="flex-1 overflow-y-auto pb-4">
+      <div className="flex-1 overflow-y-auto">
         {filtered.length === 0 ? (
-          <div className="flex flex-col items-center justify-center px-8 pt-24 text-center">
-            <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-surface-2 text-tertiary">
-              <MessageSquare size={24} />
-            </div>
-            <p className="mt-4 text-sm font-medium text-primary">{query ? '没有找到相关会话' : '暂无会话'}</p>
-            <p className="mt-1 text-xs text-secondary">去「通讯录」找一位好友开始聊天吧</p>
-          </div>
+          <div className="pt-24 text-center text-[13px] text-tertiary">{query ? '无匹配结果' : '暂无会话'}</div>
         ) : (
-          filtered.map((c) => (
-            <button
+          filtered.map((c, idx) => (
+            <div
               key={c.id}
               onClick={() => onSelect(c.id)}
-              className={`flex w-full items-center gap-3.5 px-5 py-3.5 text-left transition-colors ${
+              className={`flex cursor-pointer items-center gap-3 px-4 transition-colors ${
                 activeConvId === c.id ? 'bg-surface-2' : 'hover:bg-surface-2/60'
               }`}
             >
-              <div className="relative">
-                <Avatar name={c.name} color={c.avatarColor} size={52} group={c.type === 'group'} online={c.type === 'direct' ? !!c.peerOnline : undefined} />
+              <div className="relative py-3">
+                <Avatar name={c.name} size={50} group={c.type === 'group'} online={c.type === 'direct' ? !!c.peerOnline : undefined} />
                 {c.unreadCount > 0 && (
-                  <span className="absolute -top-1 -left-1 flex h-[19px] min-w-[19px] items-center justify-center rounded-full bg-[#FF3B30] px-1 text-[10px] font-bold text-white ring-2 ring-[var(--surface)]">
+                  <span className="absolute top-2 -left-1.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#FA5151] px-1 text-[10px] font-medium text-white">
                     {c.unreadCount > 99 ? '99+' : c.unreadCount}
                   </span>
                 )}
               </div>
-              <div className="min-w-0 flex-1 border-b border-hairline pb-0.5">
+              <div className={`min-w-0 flex-1 py-3 ${idx < filtered.length - 1 ? 'border-b border-hairline' : ''}`}>
                 <div className="flex items-baseline justify-between gap-2">
-                  <span className="truncate text-[15px] font-semibold text-primary">{c.name}</span>
-                  <span className="shrink-0 text-[11px] text-tertiary">{formatListTime(c.lastMessage?.created_at || c.updatedAt)}</span>
+                  <span className="truncate text-[16px] text-primary">{c.name}</span>
+                  <span className="shrink-0 text-[12px] text-tertiary">{formatListTime(c.lastMessage?.created_at || c.updatedAt)}</span>
                 </div>
-                <p className={`mt-1 truncate text-[13px] ${c.unreadCount > 0 ? 'font-medium text-primary' : 'text-secondary'}`}>
-                  {c.lastMessage
-                    ? `${c.type === 'group' && c.lastMessage.sender_id !== myId ? `${c.lastMessage.sender_name || ''}: ` : ''}${c.lastMessage.content}`
-                    : c.type === 'group'
-                      ? `${c.memberCount || ''} 人加入，快来打个招呼吧`
-                      : '开始一段新对话'}
-                </p>
+                <div className="mt-1 flex items-center gap-1 text-[14px] text-secondary">
+                  <span className="truncate">
+                    {c.lastMessage
+                      ? `${c.type === 'group' ? `${c.lastMessage.sender_name || ''}: ` : ''}${c.lastMessage.content}`
+                      : c.type === 'group'
+                        ? `${c.memberCount || 0} 位成员`
+                        : '暂无消息'}
+                  </span>
+                </div>
               </div>
-            </button>
+            </div>
           ))
         )}
       </div>
@@ -181,34 +159,36 @@ interface ContactsPaneProps {
 export const ContactsPane: React.FC<ContactsPaneProps> = ({ profiles, onlineIds, myId, onOpenDirect }) => {
   const [query, setQuery] = useState('');
   const others = profiles.filter((p) => p.id !== myId);
-  const filtered = others.filter((p) => p.username.toLowerCase().includes(query.toLowerCase()) || p.bio.toLowerCase().includes(query.toLowerCase()));
+  const filtered = others.filter(
+    (p) => p.username.toLowerCase().includes(query.toLowerCase()) || p.bio.toLowerCase().includes(query.toLowerCase()),
+  );
   const onlineList = filtered.filter((p) => onlineIds.has(p.id));
   const offlineList = filtered.filter((p) => !onlineIds.has(p.id));
 
   return (
     <div className="flex h-full flex-col bg-surface">
-      <div className="bg-glass sticky top-0 z-10 px-5 pt-safe">
-        <div className="pt-4 pb-3">
-          <h1 className="text-2xl font-bold tracking-tight text-primary">通讯录</h1>
-          <p className="mt-0.5 text-xs text-secondary">
-            共 {others.length} 位成员 · <span className="text-emerald-500">{onlineList.length} 人在线</span>
-          </p>
+      <div className="sticky top-0 z-10 bg-surface">
+        <div className="px-4 pt-safe">
+          <h1 className="pt-4 pb-3 text-[22px] font-semibold tracking-tight text-primary">通讯录</h1>
         </div>
-        <div className="mb-3 flex items-center gap-2 rounded-2xl bg-surface-2 px-3.5 py-2.5 ring-1 ring-[var(--border)]">
-          <Search size={15} className="text-tertiary" />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索昵称或签名"
-            className="w-full bg-transparent text-sm text-primary placeholder:text-tertiary"
-          />
+        <div className="px-4 pb-2.5">
+          <div className="flex h-9 items-center gap-2 rounded-[8px] bg-surface-2 px-3">
+            <Search size={14} className="text-tertiary" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索"
+              className="w-full bg-transparent text-[14px] text-primary placeholder:text-tertiary"
+            />
+          </div>
         </div>
+        <div className="border-b border-hairline" />
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3 pb-6">
+      <div className="flex-1 overflow-y-auto">
         {onlineList.length > 0 && (
           <>
-            <div className="px-3 pt-3 pb-2 text-xs font-semibold text-secondary">在线 ({onlineList.length})</div>
+            <div className="bg-app px-4 py-1.5 text-[12px] text-secondary">在线</div>
             {onlineList.map((p) => (
               <ContactRow key={p.id} p={p} online onOpen={() => onOpenDirect(p.id)} />
             ))}
@@ -216,17 +196,15 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({ profiles, onlineIds,
         )}
         {offlineList.length > 0 && (
           <>
-            <div className="px-3 pt-4 pb-2 text-xs font-semibold text-secondary">离线 / 其他 ({offlineList.length})</div>
+            <div className="bg-app px-4 py-1.5 text-[12px] text-secondary">离线</div>
             {offlineList.map((p) => (
               <ContactRow key={p.id} p={p} online={false} onOpen={() => onOpenDirect(p.id)} />
             ))}
           </>
         )}
         {filtered.length === 0 && (
-          <div className="px-6 pt-20 text-center text-xs leading-relaxed text-secondary">
-            暂时没有其他用户。
-            <br />
-            让朋友用邮箱或匿名方式注册同一个 Supabase 项目，就会自动出现在这里（也会自动加入公共大厅）。
+          <div className="px-8 pt-24 text-center text-[13px] leading-relaxed text-secondary">
+            暂无其他用户。好友注册同一服务器后会出现在这里。
           </div>
         )}
       </div>
@@ -235,16 +213,13 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({ profiles, onlineIds,
 };
 
 const ContactRow: React.FC<{ p: UserProfile; online: boolean; onOpen: () => void }> = ({ p, online, onOpen }) => (
-  <button onClick={onOpen} className="flex w-full items-center gap-3.5 rounded-2xl px-3 py-3 text-left transition hover:bg-surface-2 active:scale-[0.99]">
-    <Avatar name={p.username} color={p.avatar_color} size={46} online={online} />
-    <div className="min-w-0 flex-1">
-      <div className="text-[15px] font-semibold text-primary">{p.username}</div>
-      <div className="mt-0.5 truncate text-xs text-secondary">{p.bio || (online ? '在线' : '离线')}</div>
+  <div onClick={onOpen} className="flex cursor-pointer items-center gap-3 px-4 active:bg-surface-2">
+    <Avatar name={p.username} size={44} online={online} />
+    <div className="min-w-0 flex-1 border-b border-hairline py-2.5">
+      <div className="text-[15px] text-primary">{p.username}</div>
+      {p.bio && <div className="mt-0.5 truncate text-xs text-secondary">{p.bio}</div>}
     </div>
-    <div className="flex h-8 w-8 items-center justify-center rounded-full bg-surface-2 text-secondary">
-      <MessageSquare size={15} />
-    </div>
-  </button>
+  </div>
 );
 
 interface ChatRoomPaneProps {
@@ -274,11 +249,8 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({ conversation, messag
   if (!conversation) {
     return (
       <div className="hidden h-full flex-1 flex-col items-center justify-center bg-app md:flex">
-        <div className="flex h-20 w-20 items-center justify-center rounded-[26px] bg-brand-500/10 text-brand-500">
-          <MessageSquare size={34} />
-        </div>
-        <h2 className="mt-6 text-lg font-semibold text-primary">选择一个会话开始聊天</h2>
-        <p className="mt-2 text-xs text-secondary">实时同步 · 端到端传输基于 Supabase TLS 加密通道</p>
+        <MessageSquare size={36} strokeWidth={1.3} className="text-tertiary" />
+        <p className="mt-3 text-[13px] text-tertiary">选择会话开始聊天</p>
       </div>
     );
   }
@@ -299,67 +271,49 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({ conversation, messag
 
   return (
     <div className="flex h-full flex-1 flex-col bg-app">
-      {/* Room header */}
-      <div className="bg-glass sticky top-0 z-10 flex items-center gap-3 border-b border-hairline px-4 py-3 pt-safe">
-        <button onClick={onBack} className="flex h-9 w-9 items-center justify-center rounded-full text-primary transition hover:bg-surface-2 md:hidden">
-          <ArrowLeft size={21} />
-        </button>
-        <Avatar
-          name={conversation.name}
-          color={conversation.avatarColor}
-          size={38}
-          group={conversation.type === 'group'}
-          online={conversation.type === 'direct' ? online : undefined}
-        />
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-[15px] font-semibold text-primary">{conversation.name}</div>
-          <div className="text-[11px] text-secondary">
-            {conversation.type === 'group'
-              ? `${conversation.memberCount || ''} 位成员 · 群聊`
-              : online
-                ? '● 在线'
-                : '离线 · 消息将在对方上线时送达'}
+      <div className="sticky top-0 z-10 border-b border-hairline bg-glass pt-safe">
+        <div className="flex h-[52px] items-center px-2">
+          <button onClick={onBack} className="flex h-10 w-10 shrink-0 items-center justify-center text-primary md:hidden" aria-label="返回">
+            <ChevronLeft size={26} strokeWidth={1.8} />
+          </button>
+          <div className="min-w-0 flex-1 pl-1">
+            <div className="truncate text-[16px] font-medium text-primary">{conversation.name}</div>
+            <div className="text-[11px] text-secondary">
+              {conversation.type === 'group' ? `${conversation.memberCount || ''} 人` : online ? '在线' : '离线'}
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Messages */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4">
-        <div className="mx-auto max-w-2xl space-y-1">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto px-3 py-3">
+        <div className="mx-auto max-w-2xl">
           {messages.map((m, idx) => {
             const mine = m.sender_id === myId;
             const prev = idx > 0 ? messages[idx - 1] : undefined;
             const showTime = shouldShowTimeSeparator(prev, m);
             const next = idx < messages.length - 1 ? messages[idx + 1] : undefined;
-            const sameSenderNext = next && next.sender_id === m.sender_id && !shouldShowTimeSeparator(m, next);
-            const d = new Date(m.created_at);
-            const timeStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+            const compactNext = next && next.sender_id === m.sender_id && !shouldShowTimeSeparator(m, next);
 
             return (
               <div key={m.id}>
-                {showTime && <div className="my-4 text-center text-[11px] font-medium text-tertiary">{formatDayLabel(m.created_at)} · {timeStr}</div>}
-                <div className={`flex items-end gap-2.5 ${mine ? 'flex-row-reverse' : 'flex-row'} ${sameSenderNext ? 'mb-1' : 'mb-3'}`}>
+                {showTime && <div className="my-3.5 text-center text-[11px] text-tertiary">{formatDayLabel(m.created_at)}</div>}
+                <div className={`flex items-start gap-2.5 ${mine ? 'flex-row-reverse' : 'flex-row'} ${compactNext ? 'mb-1' : 'mb-3.5'}`}>
                   {!mine && (
-                    <div className={sameSenderNext ? 'invisible' : ''}>
-                      <Avatar name={m.sender_name || 'U'} color={m.sender_color} size={32} />
+                    <div className={compactNext ? 'invisible' : ''}>
+                      <Avatar name={m.sender_name || 'U'} size={36} />
                     </div>
                   )}
-                  <div className={`max-w-[78%] sm:max-w-[68%] ${mine ? 'items-end' : 'items-start'}`}>
-                    {!mine && conversation.type === 'group' && !sameSenderNext && (
-                      <div className="mb-1 ml-1 text-[11px] font-medium text-secondary">{m.sender_name || '好友'}</div>
+                  <div className={`flex max-w-[76%] flex-col sm:max-w-[68%] ${mine ? 'items-end' : 'items-start'}`}>
+                    {!mine && conversation.type === 'group' && !compactNext && (
+                      <div className="mb-1 ml-0.5 text-[11px] text-secondary">{m.sender_name || ''}</div>
                     )}
                     <div
-                      className={`whitespace-pre-wrap break-words px-4 py-2.5 text-[14.5px] leading-relaxed shadow-bubble ${
-                        mine
-                          ? 'rounded-[20px] rounded-br-[6px] bg-brand-500 text-white'
-                          : 'rounded-[20px] rounded-bl-[6px] bg-surface text-primary ring-1 ring-[var(--border)]'
+                      className={`rounded-[8px] px-3.5 py-2.5 text-[15px] leading-[1.5] break-words whitespace-pre-wrap ${
+                        mine ? 'bg-brand-500 text-white' : 'bg-surface text-primary'
                       }`}
                     >
                       {m.content}
                     </div>
-                    {!sameSenderNext && (
-                      <div className={`mt-1 text-[10px] text-tertiary ${mine ? 'text-right mr-1' : 'ml-1'}`}>{timeStr}</div>
-                    )}
                   </div>
                 </div>
               </div>
@@ -368,8 +322,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({ conversation, messag
         </div>
       </div>
 
-      {/* Composer */}
-      <div className="border-t border-hairline bg-surface px-3 py-2.5 pb-safe">
+      <div className="border-t border-hairline bg-surface px-3 py-2 pb-safe">
         <div className="mx-auto flex max-w-3xl items-end gap-2">
           <textarea
             ref={inputRef}
@@ -378,7 +331,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({ conversation, messag
             onChange={(e) => {
               setDraft(e.target.value);
               e.target.style.height = 'auto';
-              e.target.style.height = `${Math.min(e.target.scrollHeight, 120)}px`;
+              e.target.style.height = `${Math.min(e.target.scrollHeight, 110)}px`;
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -387,18 +340,18 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({ conversation, messag
               }
             }}
             enterKeyHint="send"
-            placeholder="输入消息..."
-            className="max-h-[120px] flex-1 resize-none rounded-2xl bg-surface-2 px-4 py-3 text-sm text-primary ring-1 ring-[var(--border)] placeholder:text-tertiary focus:ring-brand-500/40"
+            placeholder="发消息…"
+            className="max-h-[110px] min-h-[38px] flex-1 resize-none rounded-[8px] bg-surface-2 px-3 py-2 text-[15px] leading-[1.4] text-primary placeholder:text-tertiary"
           />
-          <button
-            onClick={doSend}
-            disabled={!draft.trim() || sending}
-            className={`flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-2xl transition ${
-              draft.trim() ? 'bg-brand-500 text-white shadow-md shadow-brand-500/25 active:scale-95' : 'bg-surface-2 text-tertiary'
-            }`}
-          >
-            <Send size={18} />
-          </button>
+          {draft.trim() && (
+            <button
+              onClick={doSend}
+              disabled={sending}
+              className="h-[38px] shrink-0 rounded-[8px] bg-brand-500 px-4 text-[14px] font-medium text-white active:bg-brand-600 disabled:opacity-60"
+            >
+              发送
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -452,161 +405,106 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
     }
   };
 
+  const cycleTheme = () => {
+    const order: ThemeMode[] = ['light', 'dark', 'system'];
+    onChangeTheme(order[(order.indexOf(themeMode) + 1) % order.length]);
+  };
+
+  const themeLabel = themeMode === 'light' ? '浅色' : themeMode === 'dark' ? '深色' : '跟随系统';
+
   return (
-    <div className="h-full overflow-y-auto bg-app px-4 pt-safe">
-      <div className="mx-auto max-w-xl space-y-4 py-5 pb-10">
-        <h1 className="px-1 text-2xl font-bold tracking-tight text-primary">我的</h1>
+    <div className="h-full overflow-y-auto bg-app">
+      <div className="px-4 pt-safe">
+        <h1 className="pt-4 pb-3 text-[22px] font-semibold tracking-tight text-primary">我的</h1>
+      </div>
 
-        {/* User card */}
-        <div className="rounded-3xl border border-hairline bg-surface p-5">
-          {!editing ? (
-            <>
-              <div className="flex items-center gap-4">
-                <Avatar name={profile.username} color={profile.avatar_color} size={64} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <h2 className="truncate text-lg font-bold text-primary">{profile.username}</h2>
-                    <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] font-medium text-secondary">
-                      {isDemo ? 'Demo 模式' : 'Supabase'}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-xs text-secondary">{email || (isDemo ? '本地离线演示账号' : '')}</p>
-                  {profile.bio && <p className="mt-1.5 text-xs text-secondary">{profile.bio}</p>}
-                </div>
-                <button
-                  onClick={() => setEditing(true)}
-                  className="flex h-9 w-9 items-center justify-center rounded-full bg-surface-2 text-secondary transition hover:text-primary"
-                >
-                  <Edit3 size={15} />
-                </button>
-              </div>
-            </>
-          ) : (
-            <div className="space-y-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-secondary">昵称</label>
-                <input
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  className="w-full rounded-xl bg-surface-2 px-3.5 py-2.5 text-sm text-primary ring-1 ring-[var(--border)]"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-secondary">个性签名</label>
-                <input
-                  value={bio}
-                  onChange={(e) => setBio(e.target.value)}
-                  placeholder="一句话介绍自己"
-                  className="w-full rounded-xl bg-surface-2 px-3.5 py-2.5 text-sm text-primary ring-1 ring-[var(--border)]"
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-1">
-                <button onClick={() => setEditing(false)} className="rounded-full px-4 py-1.5 text-xs text-secondary">
-                  取消
-                </button>
-                <button onClick={saveProfile} disabled={saving} className="rounded-full bg-brand-500 px-4 py-1.5 text-xs font-semibold text-white">
-                  保存
-                </button>
-              </div>
+      <div className="border-t border-b border-hairline bg-surface px-4 py-4">
+        {!editing ? (
+          <div onClick={() => setEditing(true)} className="flex cursor-pointer items-center gap-4">
+            <Avatar name={profile.username} size={60} />
+            <div className="min-w-0 flex-1">
+              <div className="text-[19px] font-medium text-primary">{profile.username}</div>
+              <div className="mt-0.5 text-[12px] text-secondary">{email || (isDemo ? '演示账号' : '')}</div>
+              {profile.bio && <div className="mt-1 text-[13px] text-secondary">{profile.bio}</div>}
             </div>
-          )}
-        </div>
-
-        {/* Appearance */}
-        <div className="rounded-3xl border border-hairline bg-surface p-5">
-          <div className="text-xs font-semibold uppercase tracking-wider text-secondary">外观</div>
-          <div className="mt-3 grid grid-cols-3 gap-2">
-            {([
-              { key: 'light', label: '浅色' },
-              { key: 'dark', label: '深色' },
-              { key: 'system', label: '跟随系统' },
-            ] as Array<{ key: ThemeMode; label: string }>).map((t) => (
-              <button
-                key={t.key}
-                onClick={() => onChangeTheme(t.key)}
-                className={`rounded-xl py-2 text-xs font-medium transition ${
-                  themeMode === t.key
-                    ? 'bg-brand-500 text-white shadow-sm'
-                    : 'bg-surface-2 text-secondary hover:text-primary'
-                }`}
-              >
-                {t.label}
+            <ChevronRight size={18} className="text-tertiary" />
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            <input
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="昵称"
+              className="w-full rounded-[8px] bg-surface-2 px-3 py-2.5 text-[15px] text-primary"
+            />
+            <input
+              value={bio}
+              onChange={(e) => setBio(e.target.value)}
+              placeholder="签名（选填）"
+              className="w-full rounded-[8px] bg-surface-2 px-3 py-2.5 text-[14px] text-primary placeholder:text-tertiary"
+            />
+            <div className="flex justify-end gap-2 pt-1">
+              <button onClick={() => setEditing(false)} className="px-3 py-1 text-[13px] text-secondary">
+                取消
               </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Permissions & keep alive */}
-        <div>
-          <div className="mb-3 flex items-center justify-between px-1">
-            <div className="flex items-center gap-1.5 text-sm font-bold text-primary">
-              <ShieldCheck size={16} className="text-brand-500" />
-              权限与后台保活
+              <button onClick={saveProfile} disabled={saving} className="rounded-[7px] bg-brand-500 px-4 py-1.5 text-[13px] text-white">
+                保存
+              </button>
             </div>
-            <button onClick={onReplayOnboarding} className="text-xs font-medium text-brand-500 hover:underline">
-              重播新手引导
-            </button>
           </div>
-          <PermissionCenter />
-        </div>
+        )}
+      </div>
 
-        {/* Backend & account */}
-        <div className="space-y-2 rounded-3xl border border-hairline bg-surface p-3">
-          <button onClick={onOpenConfig} className="flex w-full items-center justify-between rounded-2xl px-3 py-3 text-left transition hover:bg-surface-2">
-            <div className="flex items-center gap-3">
-              <Settings2 size={17} className="text-secondary" />
-              <div>
-                <div className="text-sm font-medium text-primary">Supabase 连接设置</div>
-                <div className="text-[11px] text-tertiary">{isDemo ? '当前为 Demo 模式，点击接入真实后端' : '更换 URL / Key 或切换为 Demo 演示'}</div>
-              </div>
-            </div>
-            <ChevronRight size={16} className="text-tertiary" />
+      <div className="space-y-3 py-4">
+        <div className="border-t border-b border-hairline bg-surface">
+          <button onClick={cycleTheme} className="flex w-full items-center justify-between border-b border-hairline px-4 py-3.5 text-left active:bg-surface-2">
+            <span className="text-[15px] text-primary">外观</span>
+            <span className="flex items-center text-[14px] text-secondary">
+              {themeLabel}
+              <ChevronRight size={15} className="ml-1 text-tertiary" />
+            </span>
           </button>
+          <button onClick={onReplayOnboarding} className="flex w-full items-center justify-between px-4 py-3.5 text-left active:bg-surface-2">
+            <span className="text-[15px] text-primary">权限设置引导</span>
+            <ChevronRight size={15} className="text-tertiary" />
+          </button>
+        </div>
 
-          <a
-            href="https://github.com/stone2010/chat"
-            target="_blank"
-            rel="noreferrer"
-            className="flex w-full items-center justify-between rounded-2xl px-3 py-3 text-left transition hover:bg-surface-2"
-          >
-            <div className="flex items-center gap-3">
-              <ExternalLink size={17} className="text-secondary" />
-              <div>
-                <div className="text-sm font-medium text-primary">开源项目与源码</div>
-                <div className="text-[11px] text-tertiary">github.com/stone2010/chat</div>
-              </div>
-            </div>
-            <ChevronRight size={16} className="text-tertiary" />
-          </a>
+        <PermissionCenter bare />
 
+        <div className="border-t border-b border-hairline bg-surface">
+          <button onClick={onOpenConfig} className="flex w-full items-center justify-between border-b border-hairline px-4 py-3.5 text-left active:bg-surface-2">
+            <span className="text-[15px] text-primary">服务器设置</span>
+            <ChevronRight size={15} className="text-tertiary" />
+          </button>
           <a
             href="https://stone2010.github.io/chat/Chat.apk"
             target="_blank"
             rel="noreferrer"
-            className="flex w-full items-center justify-between rounded-2xl px-3 py-3 text-left transition hover:bg-surface-2"
+            className="flex w-full items-center justify-between border-b border-hairline px-4 py-3.5 text-left active:bg-surface-2"
           >
-            <div className="flex items-center gap-3">
-              <Plus size={17} className="text-secondary" />
-              <div>
-                <div className="text-sm font-medium text-primary">下载 Android 手机客户端</div>
-                <div className="text-[11px] text-tertiary">支持自启动与后台保活，体验更佳</div>
-              </div>
-            </div>
-            <ExternalLink size={15} className="text-tertiary" />
+            <span className="text-[15px] text-primary">下载 Android 客户端</span>
+            <ChevronRight size={15} className="text-tertiary" />
           </a>
-
-          {!isDemo && (
-            <button
-              onClick={onSignOut}
-              className="flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-sm font-medium text-rose-500 transition hover:bg-rose-500/5"
-            >
-              <LogOut size={15} />
-              退出当前账号
-            </button>
-          )}
+          <a
+            href="https://github.com/stone2010/chat"
+            target="_blank"
+            rel="noreferrer"
+            className="flex w-full items-center justify-between px-4 py-3.5 text-left active:bg-surface-2"
+          >
+            <span className="text-[15px] text-primary">关于</span>
+            <span className="text-[13px] text-secondary">v1.0.0</span>
+          </a>
         </div>
 
-        <p className="text-center text-[11px] text-tertiary">Chat v1.0.0 · 极简实时消息</p>
+        {!isDemo && (
+          <button
+            onClick={onSignOut}
+            className="w-full border-t border-b border-hairline bg-surface py-3.5 text-center text-[15px] text-[#D94343] active:bg-surface-2"
+          >
+            退出登录
+          </button>
+        )}
       </div>
     </div>
   );
@@ -623,10 +521,10 @@ export function TabBar({
 }) {
   return (
     <div className="border-t border-hairline bg-glass pb-safe">
-      <div className="grid grid-cols-3 px-4 pt-2 pb-1.5">
-        <TabButton active={tab === 'chats'} onClick={() => onChange('chats')} label="消息" icon={<MessageSquare size={20} />} badge={unreadTotal} />
-        <TabButton active={tab === 'contacts'} onClick={() => onChange('contacts')} label="通讯录" icon={<UserPlus size={20} />} />
-        <TabButton active={tab === 'me'} onClick={() => onChange('me')} label="我的" icon={<Settings2 size={20} />} />
+      <div className="grid grid-cols-3 px-4 pt-1.5 pb-1">
+        <TabButton active={tab === 'chats'} onClick={() => onChange('chats')} label="消息" icon={<MessageSquare size={22} strokeWidth={1.8} />} badge={unreadTotal} />
+        <TabButton active={tab === 'contacts'} onClick={() => onChange('contacts')} label="通讯录" icon={<Users size={22} strokeWidth={1.8} />} />
+        <TabButton active={tab === 'me'} onClick={() => onChange('me')} label="我的" icon={<UserRound size={22} strokeWidth={1.8} />} />
       </div>
     </div>
   );
@@ -639,15 +537,15 @@ const TabButton: React.FC<{ active: boolean; onClick: () => void; label: string;
   icon,
   badge,
 }) => (
-  <button onClick={onClick} className={`flex flex-col items-center gap-0.5 py-1 transition-colors ${active ? 'text-brand-500' : 'text-secondary'}`}>
+  <button onClick={onClick} className={`flex flex-col items-center gap-0.5 py-1 ${active ? 'text-brand-500' : 'text-secondary'}`}>
     <span className="relative">
       {icon}
       {!!badge && badge > 0 && (
-        <span className="absolute -top-1.5 -right-2.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#FF3B30] px-1 text-[9px] font-bold text-white">
+        <span className="absolute -top-1 -right-2.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#FA5151] px-1 text-[10px] font-medium text-white">
           {badge > 99 ? '99+' : badge}
         </span>
       )}
     </span>
-    <span className="text-[11px] font-medium">{label}</span>
+    <span className="text-[11px]">{label}</span>
   </button>
 );
