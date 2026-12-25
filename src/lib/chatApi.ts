@@ -502,7 +502,7 @@ export class SupabaseBackend implements ChatBackend {
     // 并行拉取用户资料、成员清空水位与最新消息，避免 5~6 次跨洲串行请求拖慢切换
     const [uid, profileMap, memberRes, msgRes] = await Promise.all([
       this.ensureUser(),
-      this.refreshProfiles(),
+      this.profilesCache.size > 0 ? Promise.resolve(this.profilesCache) : this.refreshProfiles(),
       this.client
         .from('chat_conversation_members')
         .select('cleared_at')
@@ -835,14 +835,17 @@ export class SupabaseBackend implements ChatBackend {
     let replyPreview: ReplyPreview | null = null;
     if (raw.reply_to_id) {
       try {
-        const { data: rp } = await this.client
-          .from('chat_messages')
-          .select('id, sender_id, content, msg_type, recalled')
-          .eq('id', raw.reply_to_id)
-          .maybeSingle();
-        if (rp) replyPreview = toReplyPreview(rp, (id) => this.displayNameOf(id));
+        const res = await Promise.race([
+          this.client
+            .from('chat_messages')
+            .select('id, sender_id, content, msg_type, recalled')
+            .eq('id', raw.reply_to_id)
+            .maybeSingle(),
+          new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2500)),
+        ]);
+        if (res.data) replyPreview = toReplyPreview(res.data, (id) => this.displayNameOf(id));
       } catch {
-        // best effort quote preview
+        // best effort quote preview — 超时也绝不阻塞正文实时展示
       }
     }
     return {

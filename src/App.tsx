@@ -389,12 +389,19 @@ export function App() {
   }, [screen, backend, refreshConversations, scheduleConversationsRefresh, markReadLocally, refreshFriends, loadActiveMessages]);
 
   // 兜底轮询与回前台补拉：即使 Realtime 偶发断线或事件丢失，也能自动补齐
+  const pollBusyRef = useRef(false);
   useEffect(() => {
     if (screen !== 'main' || !activeConvId) return;
-    const sync = () => {
-      if (activeConvRef.current === activeConvId) loadActiveMessages(activeConvId, false);
+    const sync = async () => {
+      if (pollBusyRef.current || activeConvRef.current !== activeConvId) return;
+      pollBusyRef.current = true;
+      try {
+        await loadActiveMessages(activeConvId, false);
+      } finally {
+        pollBusyRef.current = false;
+      }
     };
-    const timer = window.setInterval(sync, 15000);
+    const timer = window.setInterval(sync, 6000);
     const onVis = () => {
       if (!document.hidden) sync();
     };
