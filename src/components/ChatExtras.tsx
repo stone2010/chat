@@ -896,7 +896,8 @@ export const MessageBody: React.FC<{
   mine: boolean;
   onOpenImage: (url: string, name?: string) => void;
   onJumpTo: (id: string) => void;
-}> = ({ msg, mine, onOpenImage, onJumpTo }) => {
+  desktop?: boolean;
+}> = ({ msg, mine, onOpenImage, onJumpTo, desktop }) => {
   if (msg.recalled) return null;
   if (msg.msg_type === 'image' && msg.attachment_url) {
     return (
@@ -906,7 +907,7 @@ export const MessageBody: React.FC<{
           src={msg.attachment_url}
           alt={msg.attachment_name || '图片'}
           onClick={() => onOpenImage(msg.attachment_url!, msg.attachment_name || undefined)}
-          className="max-h-[260px] max-w-[240px] cursor-zoom-in rounded-2xl object-cover shadow-sm transition hover:opacity-95 sm:max-w-[300px]"
+          className={desktop ? "max-h-[280px] max-w-[320px] cursor-zoom-in rounded-lg border border-md-outline-variant/50 object-cover transition hover:opacity-95" : "max-h-[260px] max-w-[240px] cursor-zoom-in rounded-2xl object-cover shadow-sm transition hover:opacity-95 sm:max-w-[300px]"}
         />
       </div>
     );
@@ -920,7 +921,7 @@ export const MessageBody: React.FC<{
           target="_blank"
           rel="noreferrer"
           download={msg.attachment_name || true}
-          className="flex min-w-[220px] items-center gap-3 rounded-2xl border border-md-outline-variant bg-md-container px-3.5 py-3 transition hover:bg-md-container-high"
+          className={desktop ? "flex min-w-[240px] items-center gap-3 rounded-lg border border-md-outline-variant bg-md-surface px-3 py-2.5 transition hover:bg-md-container" : "flex min-w-[220px] items-center gap-3 rounded-2xl border border-md-outline-variant bg-md-container px-3.5 py-3 transition hover:bg-md-container-high"}
         >
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-md-sel text-md-primary">
             <Icon name="description" size={22} />
@@ -936,10 +937,10 @@ export const MessageBody: React.FC<{
   }
   return (
     <div
-      className={`max-w-full rounded-2xl px-4 py-2.5 text-[14px] leading-[1.6] break-words [overflow-wrap:anywhere] whitespace-pre-wrap ${
+      className={`max-w-full break-words [overflow-wrap:anywhere] whitespace-pre-wrap ${desktop ? "rounded-lg px-3 py-2 text-[14px] leading-[1.55]" : "rounded-2xl px-4 py-2.5 text-[14px] leading-[1.6]"} ${
         mine
-          ? 'rounded-tr-[6px] bg-md-bubble-mine text-md-bubble-mine-text'
-          : 'rounded-tl-[6px] bg-md-bubble-other text-md-on-surface'
+          ? 'bg-md-bubble-mine text-md-bubble-mine-text ' + (desktop ? "rounded-tr-[3px]" : "rounded-tr-[6px]")
+          : 'bg-md-bubble-other text-md-on-surface ' + (desktop ? "rounded-tl-[3px]" : "rounded-tl-[6px]")
       }`}
     >
       {msg.reply_to && <ReplyQuoteBlock reply={msg.reply_to} mine={mine} onJump={onJumpTo} />}
@@ -998,6 +999,7 @@ export const GroupDetailPanel: React.FC<{
   onInvite: () => void;
   onLeave: () => void;
   onRemoveMember?: (userId: string) => void;
+  desktop?: boolean;
 }> = ({
   conv,
   members,
@@ -1010,6 +1012,7 @@ export const GroupDetailPanel: React.FC<{
   onInvite,
   onLeave,
   onRemoveMember,
+  desktop,
 }) => {
   const isOwner = conv.ownerId === myId;
   const isLobby = conv.id === '10000000-0000-0000-0000-000000000001' || conv.id === 'demo-lobby';
@@ -1023,7 +1026,7 @@ export const GroupDetailPanel: React.FC<{
   return (
     <div>
       {/* 群名 */}
-      <div className="rounded-2xl bg-md-container p-4">
+      <div className={desktop ? "px-1 py-2" : "rounded-2xl bg-md-container p-4"}>
         <div className="flex items-center justify-between">
           <span className="text-[12px] font-medium text-md-secondary">群聊名称</span>
           {isOwner && !isLobby && (
@@ -1036,7 +1039,7 @@ export const GroupDetailPanel: React.FC<{
       </div>
 
       {/* 群公告 */}
-      <div className="mt-3 rounded-2xl bg-md-container p-4">
+      <div className={desktop ? "mt-1 border-t border-md-outline-variant px-1 py-3" : "mt-3 rounded-2xl bg-md-container p-4"}>
         <div className="flex items-center justify-between">
           <span className="flex items-center gap-1.5 text-[12px] font-medium text-md-secondary">
             <Icon name="campaign" size={16} className="text-md-primary" /> 群公告
@@ -1117,7 +1120,7 @@ export const GroupDetailPanel: React.FC<{
       {!isLobby && (
         <button
           onClick={onLeave}
-          className="mt-5 flex h-11 w-full items-center justify-center gap-2 rounded-full border border-md-error/30 text-[14px] font-medium text-md-error transition hover:bg-md-error-container/30"
+          className={desktop ? "mt-4 flex h-9 w-full items-center justify-center gap-1.5 rounded-md border border-md-outline text-[13px] font-medium text-md-error transition hover:bg-md-error-container/30" : "mt-5 flex h-11 w-full items-center justify-center gap-2 rounded-full border border-md-error/30 text-[14px] font-medium text-md-error transition hover:bg-md-error-container/30"}
         >
           <Icon name={isOwner ? 'delete' : 'logout'} size={18} />
           {isOwner ? '解散群聊' : '退出群聊'}
