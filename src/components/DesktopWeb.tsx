@@ -1094,7 +1094,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                               ) : null}
                             </div>
 
-                            <div className={`flex min-w-0 max-w-[70%] flex-col ${mine ? 'items-end' : 'items-start'}`}>
+                            <div className={`flex min-w-0 max-w-[min(68%,540px)] flex-col ${mine ? 'items-end' : 'items-start'}`}>
                               {!mine && activeConversation.type === 'group' && firstInGroup && (
                                 <button
                                   onClick={() => onOpenUserProfile({ id: m.sender_id, username: m.sender_username || m.sender_name, avatar_url: m.sender_avatar_url })}
