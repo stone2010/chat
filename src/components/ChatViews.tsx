@@ -6,6 +6,7 @@ import { Avatar } from './Avatar';
 import { PermissionCenter } from './PermissionCenter';
 import { GithubCard, GitHubMark } from './GithubCard';
 import { ContactsSyncModal, GithubFriendsModal } from './CommunityModals';
+import { RobotSettingsModal } from './RobotSettingsModal';
 import { Icon, type IconName } from './Icon';
 import {
   EMOJI_LIST,
@@ -339,6 +340,7 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({
 }) => {
   const [query, setQuery] = useState('');
   const [syncOpen, setSyncOpen] = useState(false);
+  const [robotOpen, setRobotOpen] = useState(false);
   const others = profiles.filter((p) => p.id !== myId);
   const qq = query.trim().toLowerCase();
   const filtered = others.filter(
@@ -1159,6 +1161,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
   const [confirmUnbind, setConfirmUnbind] = useState(false);
   const [ghFriendsOpen, setGhFriendsOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [robotOpen, setRobotOpen] = useState(false);
   const [emailVerifyOpen, setEmailVerifyOpen] = useState(false);
   const [verifyCode, setVerifyCode] = useState('');
   const [verifyTip, setVerifyTip] = useState<string | null>(null);
@@ -1519,6 +1522,19 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
               </div>
             </div>
           </div>
+          {!isDemo && (
+            <button
+              onClick={() => setRobotOpen(true)}
+              data-testid="profile-robot-entry"
+              className="flex w-full items-center justify-between px-5 py-4 text-left transition hover:bg-md-container/60"
+            >
+              <span className="flex items-center gap-2.5 text-[15px] font-medium text-md-on-surface">
+                <Icon name="devices" size={19} className="text-md-secondary" />
+                桌面机器人接入
+              </span>
+              <Icon name="chevron_right" size={20} className="text-md-tertiary" />
+            </button>
+          )}
           <button
             onClick={onReplayOnboarding}
             className="flex w-full items-center justify-between px-5 py-4 text-left transition hover:bg-md-container/60"
@@ -1557,7 +1573,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
               className="flex w-full items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
             >
               <span className="text-[15px] font-medium text-md-on-surface">关于</span>
-              <span className="text-[13px] text-md-secondary">v1.5.0</span>
+              <span className="text-[13px] text-md-secondary">v1.6.0</span>
             </a>
           </div>
         </details>
@@ -1579,6 +1595,12 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
         myId={profile.id}
         onOpenDirect={onOpenDirect}
         onToast={onToast}
+      />
+      <RobotSettingsModal
+        open={robotOpen}
+        onClose={() => setRobotOpen(false)}
+        backend={backend}
+        onToast={onToast || (() => undefined)}
       />
       <ContactsSyncModal
         open={syncOpen}

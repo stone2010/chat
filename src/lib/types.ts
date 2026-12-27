@@ -177,3 +177,11 @@ export function formatMessagePreview(m: {
   if (m.msg_type === 'file') return `[文件] ${m.attachment_name || ''}`.trim();
   return m.content || '';
 }
+
+export interface ChatDeviceItem {
+  id: string;
+  label: string;
+  status: string;
+  last_seen_at: string | null;
+  created_at: string;
+}

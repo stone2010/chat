@@ -1,6 +1,7 @@
 import type { SupabaseClient, User } from '@supabase/supabase-js';
 import { getSupabaseClient, saveSupabaseConfig } from './supabaseClient';
 import type {
+  ChatDeviceItem,
   ContactMatchItem,
   ConversationItem,
   GithubFriendsResult,
@@ -79,6 +80,10 @@ export interface ChatBackend {
   githubRefresh(token?: string): Promise<UserProfile>;
   githubUnbind(): Promise<void>;
   githubFriends(token?: string): Promise<GithubFriendsResult>;
+  // 桌面机器人（赛博太白 / 小智）轻量绑定
+  deviceCreate(label?: string): Promise<{ id: string; label: string; pair_code: string; token: string; created_at: string }>;
+  deviceList(): Promise<ChatDeviceItem[]>;
+  deviceRevoke(id: string): Promise<boolean>;
   // 消息操作、表情回应与附件
   recallMessage(messageId: string): Promise<void>;
   toggleReaction(messageId: string, emoji: string): Promise<void>;
@@ -474,6 +479,27 @@ export class SupabaseBackend implements ChatBackend {
     const { data, error } = await this.client.rpc('chat_apply_invite', { inviter_uid: inviterUid });
     if (error) throw new Error(error.message);
     return (data || { status: 'unknown' }) as { status: string };
+  }
+
+  async deviceCreate(label?: string): Promise<{ id: string; label: string; pair_code: string; token: string; created_at: string }> {
+    await this.ensureUser();
+    const { data, error } = await this.client.rpc('chat_device_create', { p_label: label || '桌面机器人' });
+    if (error) throw new Error(error.message);
+    return data;
+  }
+
+  async deviceList(): Promise<ChatDeviceItem[]> {
+    await this.ensureUser();
+    const { data, error } = await this.client.rpc('chat_device_list');
+    if (error) throw new Error(error.message);
+    return Array.isArray(data) ? data : [];
+  }
+
+  async deviceRevoke(id: string): Promise<boolean> {
+    await this.ensureUser();
+    const { data, error } = await this.client.rpc('chat_device_revoke', { p_id: id });
+    if (error) throw new Error(error.message);
+    return !!data;
   }
 
   private async invokeGithub(action: string, token?: string): Promise<any> {
@@ -1405,6 +1431,11 @@ export class DemoBackend implements ChatBackend {
   async authVerifyRecoveryOtp() { return { ok: true }; }
   async matchContacts(): Promise<ContactMatchItem[]> { return []; }
   async applyInvite(): Promise<{ status: string }> { return { status: 'self' }; }
+  async deviceCreate(label?: string): Promise<{ id: string; label: string; pair_code: string; token: string; created_at: string }> {
+    return { id: 'demo', label: label || '桌面机器人', pair_code: '123456', token: 'demo-token', created_at: new Date().toISOString() };
+  }
+  async deviceList(): Promise<ChatDeviceItem[]> { return []; }
+  async deviceRevoke(): Promise<boolean> { return true; }
   async githubBind(): Promise<UserProfile> { return this.state.me; }
   async githubRefresh(): Promise<UserProfile> { return this.state.me; }
   async githubUnbind(): Promise<void> {}

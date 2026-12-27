@@ -937,10 +937,10 @@ export const MessageBody: React.FC<{
   }
   return (
     <div
-      className={`max-w-full break-words [overflow-wrap:anywhere] whitespace-pre-wrap ${desktop ? "rounded-lg px-3 py-2 text-[14px] leading-[1.55]" : "rounded-2xl px-4 py-2.5 text-[14px] leading-[1.6]"} ${
+      className={`max-w-full break-words [overflow-wrap:anywhere] whitespace-pre-wrap ${desktop ? "rounded-2xl px-4 py-2.5 text-[14px] leading-relaxed" : "rounded-2xl px-4 py-2.5 text-[14px] leading-[1.6]"} ${
         mine
-          ? 'bg-md-bubble-mine text-md-bubble-mine-text ' + (desktop ? "rounded-tr-[3px]" : "rounded-tr-[6px]")
-          : 'bg-md-bubble-other text-md-on-surface ' + (desktop ? "rounded-tl-[3px]" : "rounded-tl-[6px]")
+          ? 'bg-md-bubble-mine text-md-bubble-mine-text ' + (desktop ? "rounded-tr-md" : "rounded-tr-[6px]")
+          : 'bg-md-bubble-other text-md-on-surface ' + (desktop ? "rounded-tl-md" : "rounded-tl-[6px]")
       }`}
     >
       {msg.reply_to && <ReplyQuoteBlock reply={msg.reply_to} mine={mine} onJump={onJumpTo} />}

@@ -522,7 +522,7 @@ export const LandingPage: React.FC<Props> = ({ onEnterApp, appVersion }) => {
               <div className="font-mono text-[11px] font-medium tracking-wider text-[#5F6368]">LIGHTWEIGHT CORE</div>
               <h3 className="mt-2 text-[24px] font-semibold tracking-tight">轻量到未来能跑在硬件里</h3>
               <p className="mt-2.5 text-[14px] leading-relaxed text-[#5F6368]">
-                会话同步合并为单次精简 RPC，Realtime 只做增量触发、资料本地缓存。为未来 ESP32「小智」语音硬件接入预留了低功耗协议底座。
+                会话同步合并为单次精简 RPC，Realtime 只做增量触发、资料本地缓存。已适配赛博太白 ESP32-S3 桌面机器人（小智 2.0.1 / 云端 MCP），语音发消息、朗读新消息，只传短文本。
               </p>
               <div className="mt-6 space-y-3.5">
                 <div>
