@@ -53,9 +53,9 @@ begin
     v_code := lpad(floor(random() * 1000000)::text, 6, '0');
     exit when not exists (select 1 from public.chat_devices where pair_code = v_code);
   end loop;
-  v_token := encode(gen_random_bytes(24), 'hex');
+  v_token := replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '');
   insert into public.chat_devices (owner_id, label, pair_code, token_hash)
-  values (v_uid, v_label, v_code, encode(digest(v_token, 'sha256'), 'hex'))
+  values (v_uid, v_label, v_code, encode(sha256(convert_to(v_token, 'UTF8')), 'hex'))
   returning id into v_id;
   return jsonb_build_object(
     'id', v_id, 'label', v_label, 'pair_code', v_code,
@@ -123,7 +123,7 @@ begin
     return jsonb_build_object('ok', false, 'error', '缺少设备 Token');
   end if;
   select * into v_dev from public.chat_devices
-    where token_hash = encode(digest(trim(p_token), 'sha256'), 'hex') and status = 'active'
+    where token_hash = encode(sha256(convert_to(trim(p_token), 'UTF8')), 'hex') and status = 'active'
     limit 1;
   if not found then
     return jsonb_build_object('ok', false, 'error', '设备未绑定或已撤销');
