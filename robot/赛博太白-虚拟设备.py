@@ -118,21 +118,22 @@ def bridge_call(device_token, action, args=None):
 
 
 class OpusCodec:
-    def __init__(self, sr, frame_ms=FRAME_MS):
-        self.sr = sr
-        self.fs = int(sr * frame_ms / 1000)
+    """上行编码固定 16kHz/FRAME_SAMPLES，下行解码用服务器下发的采样率，二者互不干扰。"""
+    def __init__(self, down_sr, frame_ms=FRAME_MS):
+        self.down_sr = down_sr
+        self.up_fs = int(SR_UP * frame_ms / 1000)  # 上行 960 样本（16kHz·60ms）
         self.enc = av.codec.Codec('libopus', 'w').create()
         self.enc.format = 'fltp'; self.enc.layout = 'mono'; self.enc.sample_rate = SR_UP
         self.dec = av.codec.Codec('libopus', 'r').create()
-        self.dec.format = 'fltp'; self.dec.layout = 'mono'; self.dec.sample_rate = sr
+        self.dec.format = 'fltp'; self.dec.layout = 'mono'; self.dec.sample_rate = down_sr
         self.pts = 0
 
     def encode(self, pcm):
-        if len(pcm) < self.fs:
-            pcm = np.pad(pcm, (0, self.fs - len(pcm)))
-        af = av.AudioFrame.from_ndarray(pcm[:self.fs].reshape(1, -1).astype(np.float32),
+        if len(pcm) < self.up_fs:
+            pcm = np.pad(pcm, (0, self.up_fs - len(pcm)))
+        af = av.AudioFrame.from_ndarray(pcm[:self.up_fs].reshape(1, -1).astype(np.float32),
                                         format='fltp', layout='mono')
-        af.sample_rate = SR_UP; af.pts = self.pts; self.pts += self.fs
+        af.sample_rate = SR_UP; af.pts = self.pts; self.pts += self.up_fs
         # libopus 可能把 60ms 帧拆成多个 20ms 包，必须全部返回、逐个发送
         return [bytes(pkt) for pkt in self.enc.encode(af)]
 
@@ -170,7 +171,8 @@ class VirtualDevice:
         self.down_sr = SR_UP
         self.codec = None
         self.running = False
-        self.listening = False
+        self.stream_on = False      # 流式语音开关（打开后持续对话）
+        self.speaking = False       # 正在播放 TTS，暂停上行避免回声
         self.connected = False
         self.activation = ''
         self.audio_q = queue.Queue()
@@ -191,7 +193,8 @@ class VirtualDevice:
         self.stream_out.start()
 
     def _mic_cb(self, indata, frames, time, status):
-        if self.listening and self.ws and self.loop:
+        # 流式开关打开且不是正在播放 TTS 时才采集上行，避免本机扬声器回声被云端误识别
+        if self.stream_on and not self.speaking and self.ws and self.loop:
             try:
                 self.loop.call_soon_threadsafe(self.audio_q.put_nowait, indata[:, 0].copy())
             except Exception:
@@ -305,7 +308,8 @@ class VirtualDevice:
             finally:
                 self.running = False
                 self.connected = False
-                self.listening = False
+                self.stream_on = False
+                self.speaking = False
                 send_task.cancel(); recv_task.cancel()
                 self.stop_audio()
                 self.hub.push('conn', ok=False, sid=None)
@@ -316,7 +320,8 @@ class VirtualDevice:
                 chunk = await asyncio.to_thread(self.audio_q.get, True, 0.05)
             except queue.Empty:
                 continue
-            if not self.listening or not self.ws:
+            if self.speaking or not self.ws:
+                # 朗读期间丢弃积压的上行帧
                 continue
             try:
                 for pkt in self.codec.encode(chunk):
@@ -341,9 +346,25 @@ class VirtualDevice:
                     self.hub.push('face', face='happy')
                 elif t == 'tts':
                     st = j.get('state')
-                    if st == 'start': self.hub.push('face', face='talk')
-                    elif st == 'sentence_start': self.hub.push('chat', who='赛博太白', text=j.get('text', ''))
-                    elif st == 'stop': self.hub.push('face', face='idle')
+                    if st == 'start':
+                        self.speaking = True
+                        # 清空上行积压，避免朗读期间的回声被发送
+                        while not self.audio_q.empty():
+                            try: self.audio_q.get_nowait()
+                            except queue.Empty: break
+                        self.hub.push('face', face='talk')
+                    elif st == 'sentence_start':
+                        self.hub.push('chat', who='赛博太白', text=j.get('text', ''))
+                    elif st == 'stop':
+                        self.speaking = False
+                        # 朗读结束，若流式开关仍开着则恢复 auto 聆听，实现连续对话
+                        if self.stream_on:
+                            await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
+                                                           'state': 'start', 'mode': 'auto'}))
+                            self.hub.push('face', face='listen')
+                            self.hub.push('status', text='随时开口，继续说话…')
+                        else:
+                            self.hub.push('face', face='idle')
                 elif t == 'mcp':
                     reply = self.mcp_reply(j.get('payload') or {})
                     if reply:
@@ -359,23 +380,22 @@ class VirtualDevice:
                 except Exception:
                     pass
 
-    def start_listen(self):
-        if self.ws and self.sid and not self.listening:
-            self.listening = True
+    def set_stream(self, on):
+        """打开/关闭流式语音：打开后 listen mode=auto 持续推流，云端 VAD 自动断句。"""
+        if not self.ws or not self.sid or self.stream_on == on:
+            return
+        self.stream_on = on
+        if on:
+            self.speaking = False
             self.hub.push('face', face='listen')
-            self.loop.call_soon_threadsafe(
-                lambda: asyncio.create_task(self.ws.send(json.dumps({
-                    'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'manual'}))))
-            self.hub.push('status', text='聆听中… 说完点「结束说话」')
-
-    def stop_listen(self):
-        if self.listening:
-            self.listening = False
-            self.hub.push('face', face='think')
-            self.loop.call_soon_threadsafe(
-                lambda: asyncio.create_task(self.ws.send(json.dumps({
-                    'type': 'listen', 'session_id': self.sid, 'state': 'stop'}))))
-            self.hub.push('status', text='已发送，等待官方云回复…')
+            self.loop.call_soon_threadsafe(lambda: asyncio.create_task(self.ws.send(json.dumps({
+                'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'auto'}))))
+            self.hub.push('status', text='流式聆听已开启 · 直接说话即可，无需按键')
+        else:
+            self.loop.call_soon_threadsafe(lambda: asyncio.create_task(self.ws.send(json.dumps({
+                'type': 'listen', 'session_id': self.sid, 'state': 'stop'}))))
+            self.hub.push('face', face='idle')
+            self.hub.push('status', text='已关闭流式聆听')
 
 
 # ---------------- HTML 界面 ----------------
@@ -456,7 +476,7 @@ async function poll(){
    else if(e.kind==='chat')msg(e.who,e.text);
    else if(e.kind==='conn'){
     const c=$('conn');c.textContent=e.ok?'● 官方云已连接':'○ 未连接';c.className='pill'+(e.ok?' on':'');
-    $('mike').disabled=!e.ok;$('mikeText').textContent=e.ok?'点击说话':'等待连接';
+    $('mike').disabled=!e.ok;$('mikeText').textContent=e.ok?'开启语音':'等待连接';
     if(e.ok){rec=false;$('mike').classList.remove('rec')}
    }
    else if(e.kind==='activation'){$('act').style.display='block';$('act').textContent='绑定码：'+e.code+'（xiaozhi.me 控制台添加设备）'}
@@ -464,10 +484,10 @@ async function poll(){
  }catch(e){}
  setTimeout(poll,400);
 }
-$('mike').onclick=async()=>{if(rec){rec=false;$('mike').classList.remove('rec');$('mikeText').textContent='点击说话';await post('/listen/stop',1)}else{rec=true;$('mike').classList.add('rec');$('mikeText').textContent='结束说话';await post('/listen/start',1)}};
+$('mike').onclick=async()=>{if(rec){rec=false;$('mike').classList.remove('rec');$('mikeText').textContent='开启语音';await post('/stream/off',1)}else{rec=true;$('mike').classList.add('rec');$('mikeText').textContent='关闭语音';await post('/stream/on',1)}};
 $('reconnect').onclick=()=>post('/reconnect',1);
-sys('点「点击说话」，对着麦克风说：「帮我发个消息说我到家了」');
-sys('或问：「有没有新消息」「读一下最近的消息」');
+sys('点「开启语音」后直接连续说话，无需每次按键，说完自动识别并朗读回复');
+sys('试试说：「帮我发个消息说我到家了」，或「有没有新消息」');
 poll();
 </script></body></html>'''
 
@@ -520,11 +540,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = self.path.split('?')[0]
-        if p == '/listen/start':
-            if dev: dev.start_listen()
+        if p == '/stream/on':
+            if dev: dev.set_stream(True)
             self._json({'ok': True})
-        elif p == '/listen/stop':
-            if dev: dev.stop_listen()
+        elif p == '/stream/off':
+            if dev: dev.set_stream(False)
             self._json({'ok': True})
         elif p == '/reconnect':
             start_device()
