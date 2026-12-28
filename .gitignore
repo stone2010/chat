@@ -20,3 +20,6 @@ android/captures/
 
 # Capacitor
 **/capacitor-cordova-android-plugins/
+
+# Robot device credentials (contains plaintext device token)
+robot/赛博太白-设备配置.json

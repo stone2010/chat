@@ -1,0 +1,542 @@
+# -*- coding: utf-8 -*-
+"""
+赛博太白 · 虚拟小智设备（官方 xiaozhi.me 云，零本地识别模型）
+==================================================================
+把这台电脑模拟成一台小智 2.0 设备，直连官方免费云：
+  麦克风(OPUS) -> 官方云(ASR+LLM+TTS) -> 设备端 MCP -> chat_device_bridge -> 聊天
+  -> 官方云 TTS(OPUS) -> 扬声器朗读
+
+协议依据：78/xiaozhi-esp32 的 docs/websocket.md 与 docs/ota.md
+所有语音算力都在官方云，本机只做 OPUS 编解码与音频收发，与 ESP32-S3 实物同链路。
+麦克风/喇叭走本机声卡，不经过浏览器，无需网页麦克风权限。
+"""
+import asyncio
+import json
+import os
+import queue
+import threading
+import uuid
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import av
+import numpy as np
+import sounddevice as sd
+import websockets
+
+# ---------------- 配置 ----------------
+OTA_URL = os.environ.get('XIAOZHI_OTA', 'https://api.tenclass.net/xiaozhi/ota/')
+WS_URL_FALLBACK = 'wss://api.tenclass.net/xiaozhi/v1/'
+SUPABASE = 'https://bbfxexlojtsnbzlidnvg.supabase.co'
+ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJiZnhleGxvanRzbmJ6bGlkbnZnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc3MTgwNDUsImV4cCI6MjExMzI5NDA0NX0.pyRdi-_QRtIjeRoiwOmVpMo968Ofe2EvKmzo2x9HdEU'
+DEFAULT_DEVICE_TOKEN = ''  # 在 赛博太白-设备配置.json 里填写你的设备 Token
+CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '赛博太白-设备配置.json')
+PORT = 8767
+
+SR_UP = 16000
+FRAME_MS = 60
+FRAME_SAMPLES = int(SR_UP * FRAME_MS / 1000)
+
+TOOLS = [
+    {
+        'name': 'chat_send_message',
+        'description': '发送一条短消息到聊天会话。当用户说"发消息""告诉某人""帮我发""转告"时调用。text 不超过 200 字。',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'text': {'type': 'string', 'description': '要发送的消息内容'},
+                'conversation': {'type': 'string', 'description': '会话名，默认公共大厅'}
+            },
+            'required': ['text']
+        }
+    },
+    {
+        'name': 'chat_get_unread',
+        'description': '查询聊天里的未读消息数。当用户问"有没有新消息""几条未读"时调用。',
+        'inputSchema': {'type': 'object', 'properties': {}}
+    },
+    {
+        'name': 'chat_latest_messages',
+        'description': '读取聊天里最近几条消息并朗读给用户。当用户问"读一下消息""最近聊了什么""有什么新消息"时调用。',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'conversation': {'type': 'string', 'description': '会话名，默认公共大厅'},
+                'limit': {'type': 'integer', 'description': '最多几条，默认 5'}
+            }
+        }
+    }
+]
+
+
+def load_cfg():
+    base = {'mac': '02:00:00:00:00:01', 'client_id': str(uuid.uuid4()),
+            'device_token': DEFAULT_DEVICE_TOKEN}
+    if os.path.exists(CFG_PATH):
+        try:
+            with open(CFG_PATH, 'r', encoding='utf-8') as f:
+                base.update(json.load(f))
+        except Exception:
+            pass
+    else:
+        with open(CFG_PATH, 'w', encoding='utf-8') as f:
+            json.dump(base, f, ensure_ascii=False, indent=2)
+    if not base.get('device_token'):
+        print('[赛博太白] 未配置 device_token：请在 App「账号与设置 → 桌面机器人接入」生成设备凭据，'
+              '把 Token 填入同目录的 赛博太白-设备配置.json 后重启。', flush=True)
+    return base
+
+
+def ota(cfg):
+    mac, cid = cfg['mac'], cfg['client_id']
+    body = {
+        'version': 2, 'language': 'zh-CN', 'flash_size': 16777216,
+        'minimum_free_heap_size': '65536', 'mac_address': mac, 'uuid': cid,
+        'chip_model_name': 'esp32s3',
+        'application': {'name': 'xiaozhi', 'version': '2.5.4',
+                        'compile_time': 'Nov 12 2026T02:00:00Z', 'idf_version': 'v5.3',
+                        'elf_sha256': '0' * 64},
+        'board': {'type': 'cyber-taobai', 'name': '赛博太白', 'manufacturer': 'cyber', 'mac': mac},
+        'protocol': {'features': {'mcp': True, 'mcp_20260728': True}}
+    }
+    req = urllib.request.Request(OTA_URL, data=json.dumps(body).encode(), headers={
+        'Device-Id': mac, 'Client-Id': cid, 'User-Agent': 'cyber-taobai/2.5.4',
+        'Accept-Language': 'zh-CN', 'Activation-Version': '1', 'Content-Type': 'application/json'
+    }, method='POST')
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())
+
+
+def bridge_call(device_token, action, args=None):
+    payload = json.dumps({'p_token': device_token, 'p_action': action,
+                          'p_args': args or {}}).encode()
+    req = urllib.request.Request(SUPABASE + '/rest/v1/rpc/chat_device_bridge', data=payload, headers={
+        'apikey': ANON_KEY, 'Authorization': 'Bearer ' + ANON_KEY, 'Content-Type': 'application/json'
+    }, method='POST')
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())
+
+
+class OpusCodec:
+    def __init__(self, sr, frame_ms=FRAME_MS):
+        self.sr = sr
+        self.fs = int(sr * frame_ms / 1000)
+        self.enc = av.codec.Codec('libopus', 'w').create()
+        self.enc.format = 'fltp'; self.enc.layout = 'mono'; self.enc.sample_rate = SR_UP
+        self.dec = av.codec.Codec('libopus', 'r').create()
+        self.dec.format = 'fltp'; self.dec.layout = 'mono'; self.dec.sample_rate = sr
+        self.pts = 0
+
+    def encode(self, pcm):
+        if len(pcm) < self.fs:
+            pcm = np.pad(pcm, (0, self.fs - len(pcm)))
+        af = av.AudioFrame.from_ndarray(pcm[:self.fs].reshape(1, -1).astype(np.float32),
+                                        format='fltp', layout='mono')
+        af.sample_rate = SR_UP; af.pts = self.pts; self.pts += self.fs
+        # libopus 可能把 60ms 帧拆成多个 20ms 包，必须全部返回、逐个发送
+        return [bytes(pkt) for pkt in self.enc.encode(af)]
+
+    def decode(self, data):
+        out = []
+        for frame in self.dec.decode(av.Packet(data)):
+            out.append(frame.to_ndarray().reshape(-1))
+        return np.concatenate(out).astype(np.float32) if out else np.empty(0, dtype=np.float32)
+
+
+class EventHub:
+    def __init__(self):
+        self.events = []
+        self.lock = threading.Lock()
+        self.seq = 0
+
+    def push(self, kind, **data):
+        with self.lock:
+            self.seq += 1
+            self.events.append({'seq': self.seq, 'kind': kind, **data})
+            if len(self.events) > 300:
+                self.events = self.events[-150:]
+
+    def since(self, n):
+        with self.lock:
+            return [e for e in self.events if e['seq'] > n]
+
+
+class VirtualDevice:
+    def __init__(self, cfg, hub):
+        self.cfg = cfg
+        self.hub = hub
+        self.ws = None
+        self.sid = None
+        self.down_sr = SR_UP
+        self.codec = None
+        self.running = False
+        self.listening = False
+        self.connected = False
+        self.activation = ''
+        self.audio_q = queue.Queue()
+        self.play_q = queue.Queue()
+        self.stream_in = None
+        self.stream_out = None
+        self.loop = None
+
+    # ---------- 音频 ----------
+    def start_audio(self):
+        self.codec = OpusCodec(self.down_sr)
+        self.stream_in = sd.InputStream(samplerate=SR_UP, channels=1, dtype='float32',
+                                        blocksize=FRAME_SAMPLES, callback=self._mic_cb)
+        self.stream_in.start()
+        self.stream_out = sd.OutputStream(samplerate=self.down_sr, channels=1, dtype='float32',
+                                         blocksize=int(self.down_sr * FRAME_MS / 1000),
+                                         callback=self._spk_cb)
+        self.stream_out.start()
+
+    def _mic_cb(self, indata, frames, time, status):
+        if self.listening and self.ws and self.loop:
+            try:
+                self.loop.call_soon_threadsafe(self.audio_q.put_nowait, indata[:, 0].copy())
+            except Exception:
+                pass
+
+    def _spk_cb(self, outdata, frames, time, status):
+        n = frames
+        buf = np.zeros(n, dtype=np.float32)
+        got = 0
+        while got < n:
+            try:
+                piece = self.play_q.get_nowait()
+            except queue.Empty:
+                break
+            take = min(n - got, len(piece))
+            buf[got:got + take] = piece[:take]
+            got += take
+            if take < len(piece):
+                self.play_q.put_nowait(piece[take:])
+        outdata[:, 0] = buf
+
+    def stop_audio(self):
+        for s in (self.stream_in, self.stream_out):
+            try:
+                if s: s.stop(); s.close()
+            except Exception:
+                pass
+        self.stream_in = self.stream_out = None
+
+    # ---------- MCP ----------
+    def exec_tool(self, name, arguments):
+        tok = self.cfg['device_token']
+        try:
+            if name == 'chat_send_message':
+                text = str(arguments.get('text', '')).strip()
+                conv = arguments.get('conversation') or '公共大厅'
+                if not text:
+                    return '消息内容为空'
+                r = bridge_call(tok, 'send', {'conversation': conv, 'text': text})
+                if r.get('ok'):
+                    self.hub.push('chat', who='我(语音)', text=r.get('text', text))
+                    self.hub.push('status', text='已发消息：' + r.get('text', text))
+                    return '已发送到「%s」：%s' % (r.get('conversation', conv), r.get('text', text))
+                return '发送失败：' + str(r.get('error'))
+            elif name == 'chat_get_unread':
+                r = bridge_call(tok, 'status')
+                n = r.get('unread', 0) if r.get('ok') else 0
+                self.hub.push('status', text='未读消息：%d 条' % n)
+                return '当前有 %d 条未读消息' % n
+            elif name == 'chat_latest_messages':
+                conv = arguments.get('conversation') or '公共大厅'
+                lim = min(8, max(1, int(arguments.get('limit', 5))))
+                r = bridge_call(tok, 'messages', {'conversation': conv, 'limit': lim})
+                msgs = r.get('messages', []) if r.get('ok') else []
+                if not msgs:
+                    return '「%s」里暂时没有消息' % conv
+                return '；'.join('%s说：%s' % (m.get('from', '对方'), m.get('text', '')) for m in msgs)
+            return '未知工具：' + name
+        except Exception as e:
+            return '工具执行出错：' + str(e)
+
+    def mcp_reply(self, payload):
+        m = payload.get('method'); rid = payload.get('id')
+        if m == 'initialize':
+            return {'jsonrpc': '2.0', 'id': rid, 'result': {
+                'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
+                'serverInfo': {'name': 'cyber-taobai-chat', 'version': '1.0'}}}
+        if m == 'tools/list':
+            return {'jsonrpc': '2.0', 'id': rid, 'result': {'tools': TOOLS}}
+        if m == 'tools/call':
+            params = payload.get('params', {})
+            name = params.get('name'); args = params.get('arguments', {})
+            self.hub.push('status', text='云端调用工具：' + name)
+            txt = self.exec_tool(name, args)
+            return {'jsonrpc': '2.0', 'id': rid, 'result': {
+                'content': [{'type': 'text', 'text': txt}], 'isError': False}}
+        return None
+
+    # ---------- 主循环 ----------
+    async def run(self):
+        self.loop = asyncio.get_running_loop()
+        cfg = ota(self.cfg)
+        ws_url = (cfg.get('websocket') or {}).get('url') or WS_URL_FALLBACK
+        token = (cfg.get('websocket') or {}).get('token')
+        act = cfg.get('activation')
+        if act:
+            self.activation = act.get('code', '')
+            self.hub.push('activation', code=self.activation)
+        headers = {'Authorization': 'Bearer ' + (token or ''), 'Protocol-Version': '1',
+                   'Device-Id': self.cfg['mac'], 'Client-Id': self.cfg['client_id']}
+        self.hub.push('status', text='正在连接官方云 ' + ws_url)
+        async with websockets.connect(ws_url, additional_headers=headers, open_timeout=20) as ws:
+            self.ws = ws
+            await ws.send(json.dumps({
+                'type': 'hello', 'version': 1, 'features': {'mcp': True}, 'transport': 'websocket',
+                'audio_params': {'format': 'opus', 'sample_rate': SR_UP, 'channels': 1,
+                                 'frame_duration': FRAME_MS}
+            }))
+            hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+            self.sid = hello.get('session_id')
+            self.down_sr = int((hello.get('audio_params') or {}).get('sample_rate') or SR_UP)
+            self.start_audio()
+            self.running = True
+            self.connected = True
+            self.hub.push('conn', ok=True, sid=self.sid)
+            self.hub.push('status', text='已连上官方云 · 会话 %s · 下行 %dHz' % (self.sid, self.down_sr))
+            send_task = asyncio.create_task(self._sender())
+            recv_task = asyncio.create_task(self._receiver())
+            try:
+                await asyncio.gather(send_task, recv_task)
+            finally:
+                self.running = False
+                self.connected = False
+                self.listening = False
+                send_task.cancel(); recv_task.cancel()
+                self.stop_audio()
+                self.hub.push('conn', ok=False, sid=None)
+
+    async def _sender(self):
+        while self.running:
+            try:
+                chunk = await asyncio.to_thread(self.audio_q.get, True, 0.05)
+            except queue.Empty:
+                continue
+            if not self.listening or not self.ws:
+                continue
+            try:
+                for pkt in self.codec.encode(chunk):
+                    await self.ws.send(pkt)
+            except Exception:
+                break
+
+    async def _receiver(self):
+        while self.running:
+            msg = await self.ws.recv()
+            if isinstance(msg, str):
+                try:
+                    j = json.loads(msg)
+                except Exception:
+                    continue
+                t = j.get('type')
+                if t == 'stt':
+                    self.hub.push('face', face='think')
+                    self.hub.push('chat', who='我(语音)', text=j.get('text', ''))
+                    self.hub.push('status', text='官方云识别：' + j.get('text', ''))
+                elif t == 'llm':
+                    self.hub.push('face', face='happy')
+                elif t == 'tts':
+                    st = j.get('state')
+                    if st == 'start': self.hub.push('face', face='talk')
+                    elif st == 'sentence_start': self.hub.push('chat', who='赛博太白', text=j.get('text', ''))
+                    elif st == 'stop': self.hub.push('face', face='idle')
+                elif t == 'mcp':
+                    reply = self.mcp_reply(j.get('payload') or {})
+                    if reply:
+                        await self.ws.send(json.dumps({'type': 'mcp', 'session_id': self.sid,
+                                                       'payload': reply}))
+                elif t == 'alert':
+                    self.hub.push('status', text='云提示：' + str(j.get('message', '')))
+            else:
+                try:
+                    pcm = self.codec.decode(msg)
+                    if pcm.size:
+                        self.play_q.put_nowait(pcm)
+                except Exception:
+                    pass
+
+    def start_listen(self):
+        if self.ws and self.sid and not self.listening:
+            self.listening = True
+            self.hub.push('face', face='listen')
+            self.loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(self.ws.send(json.dumps({
+                    'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'manual'}))))
+            self.hub.push('status', text='聆听中… 说完点「结束说话」')
+
+    def stop_listen(self):
+        if self.listening:
+            self.listening = False
+            self.hub.push('face', face='think')
+            self.loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(self.ws.send(json.dumps({
+                    'type': 'listen', 'session_id': self.sid, 'state': 'stop'}))))
+            self.hub.push('status', text='已发送，等待官方云回复…')
+
+
+# ---------------- HTML 界面 ----------------
+HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>赛博太白 · 虚拟小智设备（官方云）</title>
+<style>
+:root{--paper:#F7F6F2;--card:#fff;--ink:#18181B;--muted:#71717A;--line:#E6E5E0;--brand:#2563EB;--oled:#0C1116;--glow:#7CE0C3}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font-family:-apple-system,"Microsoft YaHei UI","PingFang SC",sans-serif;height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.app{width:100%;max-width:960px;height:min(680px,94vh);background:var(--card);border:1px solid var(--line);border-radius:20px;box-shadow:0 14px 44px rgba(24,24,27,.08);overflow:hidden;display:flex;flex-direction:column}
+.top{display:flex;align-items:center;justify-content:space-between;padding:15px 22px;border-bottom:1px solid var(--line);background:#FCFBF8}
+.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px}.brand .dot{width:10px;height:10px;border-radius:50%;background:var(--glow);box-shadow:0 0 0 4px rgba(124,224,195,.2)}
+.brand small{font-weight:500;color:var(--muted);font-size:11px;margin-left:4px}
+.pill{font-size:11px;font-weight:600;padding:5px 11px;border-radius:999px;background:#F4F4F5;color:#71717A}.pill.on{background:#EFF4FF;color:var(--brand)}
+.body{display:flex;flex:1;min-height:0}
+.left{width:280px;flex-shrink:0;background:linear-gradient(180deg,#FCFBF9,#F3F1EB);border-right:1px solid var(--line);padding:22px 20px;display:flex;flex-direction:column;align-items:center;gap:14px}
+.shell{width:100%;max-width:240px;background:#fff;border:1px solid #E8E6E0;border-radius:24px;padding:18px 16px;box-shadow:0 8px 24px rgba(24,24,27,.05);text-align:center;transition:transform .25s}
+.shell.nod{transform:rotate(-3deg) translateY(2px)}
+.oled{background:var(--oled);border-radius:14px;height:146px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden}
+.oled svg{width:120px;height:92px;filter:drop-shadow(0 0 6px rgba(124,224,195,.45))}
+.oled-label{position:absolute;bottom:9px;left:0;right:0;text-align:center;font:9px Consolas,monospace;letter-spacing:.1em;color:#6EE7C8}
+.mike{width:72px;height:72px;border-radius:50%;border:none;cursor:pointer;margin:14px auto 4px;background:var(--brand);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;box-shadow:0 8px 20px rgba(37,99,235,.28);font-size:11px;font-weight:600;transition:.15s}
+.mike:hover{transform:translateY(-1px)}.mike.rec{background:#EF4444;box-shadow:0 0 0 10px rgba(239,68,68,.14)}.mike:disabled{background:#D4D4D8;cursor:not-allowed;box-shadow:none}
+.mike svg{width:22px;height:22px}
+.status{font-size:11px;color:var(--muted);line-height:1.5;min-height:32px}
+.act{font-size:11px;color:var(--brand);font-weight:600;display:none}
+.hw{margin-top:auto;font-size:10px;color:#A1A1AA;line-height:1.8;text-align:left;width:100%}
+.right{flex:1;min-width:0;display:flex;flex-direction:column}
+.rhead{display:flex;align-items:center;justify-content:space-between;padding:13px 18px;border-bottom:1px solid var(--line);background:#FCFBF8}
+.rhead b{font-size:13px}.rhead button{border:1px solid var(--line);background:#fff;border-radius:9px;padding:6px 11px;font-size:11px;cursor:pointer}
+.chat{flex:1;overflow-y:auto;padding:18px;background:#FDFCF9;display:flex;flex-direction:column;gap:11px}
+.msg{max-width:82%;font-size:13px;line-height:1.6}.msg.me{align-self:flex-end;text-align:right}.msg.bot{align-self:flex-start}
+.bubble{display:inline-block;padding:8px 13px;border-radius:14px;word-break:break-word}
+.msg.me .bubble{background:var(--brand);color:#fff;border-bottom-right-radius:4px}
+.msg.bot .bubble{background:#F1F1F0;color:var(--ink);border-bottom-left-radius:4px}
+.meta{font-size:10px;color:var(--muted);margin-top:3px}
+.sys{align-self:center;font-size:11px;color:var(--muted);background:#F4F4F5;padding:5px 12px;border-radius:999px;text-align:center}
+</style></head><body>
+<div class="app">
+ <div class="top"><div class="brand"><span class="dot"></span>赛博太白 <small>虚拟小智设备 · 官方 xiaozhi.me 云 · 零本地识别模型</small></div>
+  <span class="pill" id="conn">○ 未连接</span></div>
+ <div class="body">
+  <div class="left">
+   <div class="shell" id="shell"><div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
+    <button class="mike" id="mike" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg><span id="mikeText">等待连接</span></button>
+    <div class="status" id="status">正在连接官方云…</div><div class="act" id="act"></div>
+   </div>
+   <div class="hw">主控：ESP32-S3（模拟）<br>麦克风：INMP441（本机声卡）<br>喇叭：MAX98357A（本机声卡）<br>语音算力：官方云（免费）</div>
+  </div>
+  <div class="right">
+   <div class="rhead"><b>语音对话与聊天收发</b><button id="reconnect">重连</button></div>
+   <div class="chat" id="chat"></div>
+  </div>
+ </div>
+</div>
+<script>
+const FACES={
+ idle:'<rect x="26" y="28" width="16" height="16" rx="8" fill="#7CE0C3"/><rect x="78" y="28" width="16" height="16" rx="8" fill="#7CE0C3"/><path d="M46 62 Q60 74 74 62" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/>',
+ listen:'<circle cx="34" cy="36" r="8" fill="#7CE0C3"/><circle cx="86" cy="36" r="8" fill="#7CE0C3"/><ellipse cx="60" cy="66" rx="9" ry="12" fill="#7CE0C3"/>',
+ think:'<circle cx="34" cy="34" r="7" fill="#7CE0C3"/><circle cx="86" cy="34" r="7" fill="#7CE0C3"/><path d="M48 64 Q60 58 72 64" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><circle cx="42" cy="14" r="3" fill="#7CE0C3"/><circle cx="56" cy="9" r="3" fill="#7CE0C3"/>',
+ talk:'<path d="M24 36 Q34 24 44 36" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M76 36 Q86 24 96 36" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><ellipse cx="60" cy="64" rx="13" ry="11" fill="#7CE0C3"/>',
+ happy:'<path d="M24 38 Q34 26 44 38" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M76 38 Q86 26 96 38" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M42 58 Q60 80 78 58" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/>'
+};
+const LABEL={idle:'IDLE · 待机中',listen:'LISTENING · 聆听中',think:'THINKING · 官方云识别',talk:'SPEAKING · 朗读中',happy:'HAPPY · 完成'};
+let seq=0,rec=false;
+const $=id=>document.getElementById(id);
+function face(k){$('face').innerHTML=FACES[k]||FACES.idle;$('oledLabel').textContent=LABEL[k]||k.toUpperCase()}
+function sys(t){const d=document.createElement('div');d.className='sys';d.textContent=t;$('chat').appendChild(d);scroll()}
+function msg(who,text){const d=document.createElement('div');d.className='msg '+(String(who).startsWith('我')?'me':'bot');d.innerHTML='<div class="bubble"></div><div class="meta">'+who+'</div>';d.querySelector('.bubble').textContent=text;$('chat').appendChild(d);scroll()}
+function scroll(){$('chat').scrollTop=$('chat').scrollHeight}
+async function post(p,b){return fetch(p,b?{method:'POST'}:{}).then(r=>r.json())}
+async function poll(){
+ try{
+  const ev=await post('/events?since='+seq);
+  for(const e of ev.events||[]){seq=e.seq;
+   if(e.kind==='status')$('status').textContent=e.text;
+   else if(e.kind==='face'){face(e.face);if(e.face==='happy'||e.face==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}}
+   else if(e.kind==='chat')msg(e.who,e.text);
+   else if(e.kind==='conn'){
+    const c=$('conn');c.textContent=e.ok?'● 官方云已连接':'○ 未连接';c.className='pill'+(e.ok?' on':'');
+    $('mike').disabled=!e.ok;$('mikeText').textContent=e.ok?'点击说话':'等待连接';
+    if(e.ok){rec=false;$('mike').classList.remove('rec')}
+   }
+   else if(e.kind==='activation'){$('act').style.display='block';$('act').textContent='绑定码：'+e.code+'（xiaozhi.me 控制台添加设备）'}
+  }
+ }catch(e){}
+ setTimeout(poll,400);
+}
+$('mike').onclick=async()=>{if(rec){rec=false;$('mike').classList.remove('rec');$('mikeText').textContent='点击说话';await post('/listen/stop',1)}else{rec=true;$('mike').classList.add('rec');$('mikeText').textContent='结束说话';await post('/listen/start',1)}};
+$('reconnect').onclick=()=>post('/reconnect',1);
+sys('点「点击说话」，对着麦克风说：「帮我发个消息说我到家了」');
+sys('或问：「有没有新消息」「读一下最近的消息」');
+poll();
+</script></body></html>'''
+
+
+hub = EventHub()
+dev = None
+dev_lock = threading.Lock()
+
+
+def start_device():
+    global dev
+    with dev_lock:
+        if dev and dev.connected:
+            return
+        cfg = load_cfg()
+        dev = VirtualDevice(cfg, hub)
+        def run():
+            try:
+                asyncio.run(dev.run())
+            except Exception as e:
+                hub.push('status', text='连接失败：' + str(e)[:200])
+                hub.push('conn', ok=False, sid=None)
+        threading.Thread(target=run, daemon=True).start()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _json(self, obj, code=200):
+        b = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(b)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if self.path.startswith('/events'):
+            n = 0
+            if 'since=' in self.path:
+                try: n = int(self.path.split('since=')[1].split('&')[0])
+                except Exception: n = 0
+            self._json({'events': hub.since(n)})
+        else:
+            b = HTML.encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+    def do_POST(self):
+        p = self.path.split('?')[0]
+        if p == '/listen/start':
+            if dev: dev.start_listen()
+            self._json({'ok': True})
+        elif p == '/listen/stop':
+            if dev: dev.stop_listen()
+            self._json({'ok': True})
+        elif p == '/reconnect':
+            start_device()
+            self._json({'ok': True})
+        else:
+            self._json({'ok': False}, 404)
+
+    def log_message(self, *args):
+        pass
+
+
+if __name__ == '__main__':
+    start_device()
+    print('[赛博太白] 虚拟设备服务就绪 http://127.0.0.1:%d' % PORT, flush=True)
+    ThreadingHTTPServer(('127.0.0.1', PORT), Handler).serve_forever()

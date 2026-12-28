@@ -1,0 +1,49 @@
+# 赛博太白 · 虚拟小智设备（官方云，零本地识别模型）
+
+把一台电脑模拟成小智 2.0 设备，直连官方免费云 `xiaozhi.me`，用语音收发 Chat 消息。与 ESP32-S3 实物赛博太白**同一条链路**，硬件端零算力：
+
+```
+麦克风(OPUS) ──▶ 官方 xiaozhi.me 云(ASR + LLM + TTS，免费)
+                        │ WebSocket 上的设备端 MCP(JSON-RPC 2.0)
+                        ▼
+                 chat_device_bridge ──▶ 聊天消息收发
+                        │
+官方云 TTS(OPUS) ◀── 扬声器朗读
+```
+
+语音算力全在官方云，本机只做 OPUS 编解码与音频采集/播放（走本机声卡，**不经过浏览器，无需网页麦克风权限**）。无需部署 Edge Function，也无需激活码——OTA 会自动下发 WebSocket 地址与 token。
+
+## 快速开始
+
+1. 安装依赖（Python 3.10+，需本机可用麦克风与扬声器）：
+   ```bash
+   pip install -r requirements.txt
+   ```
+2. 复制配置模板并填入设备 Token：
+   ```bash
+   cp 赛博太白-设备配置.example.json 赛博太白-设备配置.json
+   ```
+   Token 获取：打开 Chat 网页版或 Android App → **账号与设置 → 桌面机器人接入 → 生成新设备凭据**，一次性明文 Token 仅显示一次，填入 `device_token`。
+
+   > `赛博太白-设备配置.json` 含设备明文 Token，**已加入 .gitignore，切勿提交到公开仓库**。
+
+3. 启动：
+   ```bash
+   python 赛博太白-虚拟设备.py
+   ```
+   浏览器打开 `http://127.0.0.1:8767/`，点「点击说话」，对着麦克风说：
+   - 「帮我发个消息，说我到家了」→ 官方云 ASR → LLM 调 `chat_send_message` → 写入聊天
+   - 「有没有新消息」/「读一下最近的消息」→ 调 `chat_get_unread` / `chat_latest_messages` → TTS 朗读
+
+## 协议依据
+
+遵循 `78/xiaozhi-esp32` 的 `docs/websocket.md` 与 `docs/ota.md`：
+- OTA：`POST https://api.tenclass.net/xiaozhi/ota/`，带 `Device-Id` / `Client-Id` / `Activation-Version: 1` 等身份头，返回 `websocket.url` 与 `websocket.token`。
+- WebSocket：`wss://api.tenclass.net/xiaozhi/v1/`，握手带 `Authorization: Bearer <token>`、`Protocol-Version: 1`、`Device-Id`、`Client-Id`；二进制帧为裸 OPUS（上行 16kHz/60ms，下行 24kHz）。
+- 控制消息：`hello` / `listen` / `stt` / `llm` / `tts` / `mcp`（`payload` 为 JSON-RPC 2.0）。
+- 设备端 MCP 工具：`chat_send_message`、`chat_get_unread`、`chat_latest_messages`，通过已上线的 `chat_device_bridge` SQL RPC 以绑定用户身份收发，限量短文本（会话 ≤12、消息 ≤8、预览 ≤60 字、发送 ≤200 字）。
+
+## 已知注意
+
+- PyAV 的 libopus 会把 60ms（960 样本）编码拆成 3 个 20ms 包，必须全部逐个发送；只取第一个会造成音频缺损、识别错乱。
+- 上行按真实 60ms 节奏发送，勿一次性突发推完，否则云端 ASR 断句失准。
