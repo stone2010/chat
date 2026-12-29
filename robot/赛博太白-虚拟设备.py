@@ -174,6 +174,8 @@ class VirtualDevice:
         self.stream_on = False      # 流式语音开关（打开后持续对话）
         self.speaking = False       # 正在播放 TTS，暂停上行避免回声
         self.connected = False
+        self.want_stream = False     # 用户期望的流式开关，跨自动重连保持
+        self.alive = False           # 后台保活线程是否在运行
         self.activation = ''
         self.audio_q = queue.Queue()
         self.play_q = queue.Queue()
@@ -273,46 +275,68 @@ class VirtualDevice:
                 'content': [{'type': 'text', 'text': txt}], 'isError': False}}
         return None
 
-    # ---------- 主循环 ----------
+    # ---------- 主循环（自动重连保活） ----------
     async def run(self):
         self.loop = asyncio.get_running_loop()
-        cfg = ota(self.cfg)
-        ws_url = (cfg.get('websocket') or {}).get('url') or WS_URL_FALLBACK
-        token = (cfg.get('websocket') or {}).get('token')
-        act = cfg.get('activation')
-        if act:
-            self.activation = act.get('code', '')
-            self.hub.push('activation', code=self.activation)
-        headers = {'Authorization': 'Bearer ' + (token or ''), 'Protocol-Version': '1',
-                   'Device-Id': self.cfg['mac'], 'Client-Id': self.cfg['client_id']}
-        self.hub.push('status', text='正在连接官方云 ' + ws_url)
-        async with websockets.connect(ws_url, additional_headers=headers, open_timeout=20) as ws:
-            self.ws = ws
-            await ws.send(json.dumps({
-                'type': 'hello', 'version': 1, 'features': {'mcp': True}, 'transport': 'websocket',
-                'audio_params': {'format': 'opus', 'sample_rate': SR_UP, 'channels': 1,
-                                 'frame_duration': FRAME_MS}
-            }))
-            hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
-            self.sid = hello.get('session_id')
-            self.down_sr = int((hello.get('audio_params') or {}).get('sample_rate') or SR_UP)
-            self.start_audio()
-            self.running = True
-            self.connected = True
-            self.hub.push('conn', ok=True, sid=self.sid)
-            self.hub.push('status', text='已连上官方云 · 会话 %s · 下行 %dHz' % (self.sid, self.down_sr))
-            send_task = asyncio.create_task(self._sender())
-            recv_task = asyncio.create_task(self._receiver())
+        backoff = 1.0
+        while True:
             try:
-                await asyncio.gather(send_task, recv_task)
-            finally:
-                self.running = False
-                self.connected = False
-                self.stream_on = False
-                self.speaking = False
-                send_task.cancel(); recv_task.cancel()
-                self.stop_audio()
+                cfg = ota(self.cfg)
+                ws_url = (cfg.get('websocket') or {}).get('url') or WS_URL_FALLBACK
+                token = (cfg.get('websocket') or {}).get('token')
+                act = cfg.get('activation')
+                if act:
+                    self.activation = act.get('code', '')
+                    self.hub.push('activation', code=self.activation)
+                headers = {'Authorization': 'Bearer ' + (token or ''), 'Protocol-Version': '1',
+                           'Device-Id': self.cfg['mac'], 'Client-Id': self.cfg['client_id']}
+                self.hub.push('status', text='正在连接官方云 ' + ws_url)
+                async with websockets.connect(ws_url, additional_headers=headers,
+                                              open_timeout=20, ping_interval=20, ping_timeout=20) as ws:
+                    self.ws = ws
+                    await ws.send(json.dumps({
+                        'type': 'hello', 'version': 1, 'features': {'mcp': True}, 'transport': 'websocket',
+                        'audio_params': {'format': 'opus', 'sample_rate': SR_UP, 'channels': 1,
+                                         'frame_duration': FRAME_MS}
+                    }))
+                    hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+                    self.sid = hello.get('session_id')
+                    self.down_sr = int((hello.get('audio_params') or {}).get('sample_rate') or SR_UP)
+                    self.start_audio()
+                    self.running = True
+                    self.connected = True
+                    backoff = 1.0
+                    self.hub.push('conn', ok=True, sid=self.sid, stream=self.want_stream)
+                    self.hub.push('status', text='已连上官方云 · 会话 %s · 下行 %dHz' % (self.sid, self.down_sr))
+                    # 若用户此前开启了流式语音，重连后自动恢复持续聆听
+                    if self.want_stream:
+                        self.stream_on = True
+                        self.speaking = False
+                        self.hub.push('face', face='listen')
+                        await ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
+                                                  'state': 'start', 'mode': 'auto'}))
+                        self.hub.push('status', text='流式聆听已恢复 · 直接说话即可')
+                    send_task = asyncio.create_task(self._sender())
+                    recv_task = asyncio.create_task(self._receiver())
+                    try:
+                        await asyncio.gather(send_task, recv_task)
+                    finally:
+                        self.running = False
+                        self.connected = False
+                        self.stream_on = False
+                        self.speaking = False
+                        self.ws = None
+                        send_task.cancel(); recv_task.cancel()
+                        self.stop_audio()
+                        self.hub.push('conn', ok=False, sid=None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.ws = None
+                self.hub.push('status', text='连接中断，自动重连中…（%s）' % str(e)[:90])
                 self.hub.push('conn', ok=False, sid=None)
+            await asyncio.sleep(backoff)
+            backoff = min(6.0, backoff * 1.5)
 
     async def _sender(self):
         while self.running:
@@ -382,7 +406,8 @@ class VirtualDevice:
 
     def set_stream(self, on):
         """打开/关闭流式语音：打开后 listen mode=auto 持续推流，云端 VAD 自动断句。"""
-        if not self.ws or not self.sid or self.stream_on == on:
+        self.want_stream = on
+        if not self.ws or not self.sid or not self.connected or self.stream_on == on:
             return
         self.stream_on = on
         if on:
@@ -436,7 +461,7 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 </style></head><body>
 <div class="app">
  <div class="top"><div class="brand"><span class="dot"></span>赛博太白 <small>虚拟小智设备 · 官方 xiaozhi.me 云 · 零本地识别模型</small></div>
-  <span class="pill" id="conn">○ 未连接</span></div>
+  <span class="pill" id="conn">○ 重连中…</span></div>
  <div class="body">
   <div class="left">
    <div class="shell" id="shell"><div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
@@ -475,10 +500,14 @@ async function poll(){
    else if(e.kind==='face'){face(e.face);if(e.face==='happy'||e.face==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}}
    else if(e.kind==='chat')msg(e.who,e.text);
    else if(e.kind==='conn'){
-    const c=$('conn');c.textContent=e.ok?'● 官方云已连接':'○ 未连接';c.className='pill'+(e.ok?' on':'');
-    $('mike').disabled=!e.ok;$('mikeText').textContent=e.ok?'开启语音':'等待连接';
-    if(e.ok){rec=false;$('mike').classList.remove('rec')}
+    const c=$('conn');c.textContent=e.ok?'● 官方云已连接':'○ 重连中…';c.className='pill'+(e.ok?' on':'');
+    $('mike').disabled=!e.ok;
+    if(e.ok){
+     rec=!!e.stream;$('mike').classList.toggle('rec',rec);
+     $('mikeText').textContent=rec?'关闭语音':'开启语音';
+    }else{$('mikeText').textContent='等待连接';$('mike').classList.remove('rec')}
    }
+
    else if(e.kind==='activation'){$('act').style.display='block';$('act').textContent='绑定码：'+e.code+'（xiaozhi.me 控制台添加设备）'}
   }
  }catch(e){}
@@ -500,16 +529,19 @@ dev_lock = threading.Lock()
 def start_device():
     global dev
     with dev_lock:
-        if dev and dev.connected:
+        if dev and dev.alive:
             return
         cfg = load_cfg()
         dev = VirtualDevice(cfg, hub)
+        dev.alive = True
         def run():
             try:
                 asyncio.run(dev.run())
             except Exception as e:
-                hub.push('status', text='连接失败：' + str(e)[:200])
+                hub.push('status', text='服务异常，正在重启…（%s）' % str(e)[:150])
                 hub.push('conn', ok=False, sid=None)
+            finally:
+                dev.alive = False
         threading.Thread(target=run, daemon=True).start()
 
 
@@ -547,7 +579,14 @@ class Handler(BaseHTTPRequestHandler):
             if dev: dev.set_stream(False)
             self._json({'ok': True})
         elif p == '/reconnect':
-            start_device()
+            # 主动断开当前 ws，触发保活循环立即重连
+            if dev and dev.ws and dev.loop:
+                try:
+                    dev.loop.call_soon_threadsafe(lambda: asyncio.create_task(dev.ws.close()))
+                except Exception:
+                    pass
+            else:
+                start_device()
             self._json({'ok': True})
         else:
             self._json({'ok': False}, 404)
