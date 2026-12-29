@@ -15,6 +15,7 @@ import json
 import os
 import queue
 import threading
+import time
 import uuid
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -189,6 +190,9 @@ class VirtualDevice:
         self.connected = False
         self.want_stream = False     # 用户期望的流式开关，跨自动重连保持
         self.alive = False           # 后台保活线程是否在运行
+        self.muted = False           # 通话静音
+        self.call_mode = False       # 通话模式（开启后才推 mic/spk 电平）
+        self.last_level = 0.0        # 电平事件节流时间戳
         self.activation = ''
         self.audio_q = queue.Queue()
         self.play_q = queue.Queue()
@@ -207,15 +211,22 @@ class VirtualDevice:
                                          callback=self._spk_cb)
         self.stream_out.start()
 
-    def _mic_cb(self, indata, frames, time, status):
-        # 流式开关打开且不是正在播放 TTS 时才采集上行，避免本机扬声器回声被云端误识别
-        if self.stream_on and not self.speaking and self.ws and self.loop:
+    def _mic_cb(self, indata, frames, cbtime, status):
+        # 通话模式下节流推送麦克风电平，用于通话界面声波动画
+        if self.call_mode and self.loop:
+            now = time.monotonic()
+            if now - self.last_level >= 0.08:
+                self.last_level = now
+                rms = float(np.sqrt(np.mean(indata[:, 0] ** 2)))
+                self.hub.push('level', who='mic', v=min(1.0, rms * 12))
+        # 静音或流式关闭、或正在播放 TTS 时不采集上行，避免本机扬声器回声被云端误识别
+        if not self.muted and self.stream_on and not self.speaking and self.ws and self.loop:
             try:
                 self.loop.call_soon_threadsafe(self.audio_q.put_nowait, indata[:, 0].copy())
             except Exception:
                 pass
 
-    def _spk_cb(self, outdata, frames, time, status):
+    def _spk_cb(self, outdata, frames, cbtime, status):
         n = frames
         buf = np.zeros(n, dtype=np.float32)
         got = 0
@@ -230,6 +241,9 @@ class VirtualDevice:
             if take < len(piece):
                 self.play_q.put_nowait(piece[take:])
         outdata[:, 0] = buf
+        if self.call_mode and got > 0:
+            rms = float(np.sqrt(np.mean(buf ** 2)))
+            self.hub.push('level', who='spk', v=min(1.0, rms * 12))
 
     def stop_audio(self):
         for s in (self.stream_in, self.stream_out):
@@ -429,6 +443,26 @@ class VirtualDevice:
                 except Exception:
                     pass
 
+    def set_call(self, on):
+        """进入/退出通话模式：自动开启流式语音并推电平，退出时关闭流式。"""
+        self.call_mode = on
+        if on:
+            self.muted = False
+            self.set_stream(True)
+            self.hub.push('call', on=True)
+        else:
+            self.muted = False
+            self.set_stream(False)
+            self.hub.push('call', on=False)
+
+    def set_mute(self, on):
+        self.muted = on
+        if on:
+            while not self.audio_q.empty():
+                try: self.audio_q.get_nowait()
+                except queue.Empty: break
+        self.hub.push('mute', on=on)
+
     def set_stream(self, on):
         """打开/关闭流式语音：打开后 listen mode=auto 持续推流，云端 VAD 自动断句。"""
         self.want_stream = on
@@ -460,6 +494,10 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 .brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px}.brand .dot{width:10px;height:10px;border-radius:50%;background:var(--glow);box-shadow:0 0 0 4px rgba(124,224,195,.2)}
 .brand small{font-weight:500;color:var(--muted);font-size:11px;margin-left:4px}
 .pill{font-size:11px;font-weight:600;padding:5px 11px;border-radius:999px;background:#F4F4F5;color:#71717A}.pill.on{background:#EFF4FF;color:var(--brand)}
+.top-right{display:flex;align-items:center;gap:9px}
+.callbtn{border:1px solid #BBDBFF;background:#EFF4FF;color:var(--brand);border-radius:999px;padding:6px 13px;font-size:11px;font-weight:700;cursor:pointer;display:flex;align-items:center;gap:5px;transition:.15s}
+.callbtn:hover{background:#DCE9FF}.callbtn.live{background:#16A34A;border-color:#16A34A;color:#fff}
+.callbtn svg{width:13px;height:13px}
 .body{display:flex;flex:1;min-height:0}
 .left{width:280px;flex-shrink:0;background:linear-gradient(180deg,#FCFBF9,#F3F1EB);border-right:1px solid var(--line);padding:22px 20px;display:flex;flex-direction:column;align-items:center;gap:14px}
 .shell{width:100%;max-width:240px;background:#fff;border:1px solid #E8E6E0;border-radius:24px;padding:18px 16px;box-shadow:0 8px 24px rgba(24,24,27,.05);text-align:center;transition:transform .25s}
@@ -483,10 +521,35 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 .msg.bot .bubble{background:#F1F1F0;color:var(--ink);border-bottom-left-radius:4px}
 .meta{font-size:10px;color:var(--muted);margin-top:3px}
 .sys{align-self:center;font-size:11px;color:var(--muted);background:#F4F4F5;padding:5px 12px;border-radius:999px;text-align:center}
+/* 通话模式覆盖层 */
+.callview{position:absolute;inset:0;background:radial-gradient(120% 80% at 50% 25%,#1B2A3A 0%,#0C1520 55%,#080E16 100%);color:#F4F7FB;display:none;flex-direction:column;z-index:20}
+.callview.show{display:flex}
+.cv-top{display:flex;align-items:center;justify-content:space-between;padding:18px 24px}
+.cv-top b{font-size:14px;font-weight:700;letter-spacing:.02em}
+.cv-timer{font:13px Consolas,monospace;color:#9DB4C8;background:rgba(255,255,255,.07);padding:5px 12px;border-radius:999px}
+.cv-stage{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;position:relative;overflow:hidden}
+.cv-orb{width:172px;height:172px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#2A485E,#122334);border:1px solid rgba(124,224,195,.35);display:flex;align-items:center;justify-content:center;position:relative;box-shadow:0 0 60px rgba(124,224,195,.12);transition:.15s}
+.cv-orb svg{width:110px;height:84px;filter:drop-shadow(0 0 8px rgba(124,224,195,.5))}
+.cv-wave{display:flex;align-items:center;justify-content:center;gap:4px;height:34px}
+.cv-wave i{width:4px;height:6px;border-radius:4px;background:var(--glow);opacity:.85;transition:height .09s ease}
+.cv-who{font-size:20px;font-weight:700}.cv-state{font-size:12px;color:#9DB4C8;min-height:18px}
+.cv-caption{width:min(560px,86%);min-height:76px;max-height:110px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:0 8px;margin-bottom:8px}
+.cv-cap{font-size:13px;line-height:1.55;padding:8px 13px;border-radius:13px;align-self:flex-start;background:rgba(255,255,255,.08);max-width:92%}
+.cv-cap.me{align-self:flex-end;background:rgba(37,99,235,.55)}
+.cv-cap small{display:block;font-size:9px;color:#8FA8BC;margin-bottom:2px}
+.cv-ctrl{display:flex;align-items:center;justify-content:center;gap:20px;padding:0 24px 30px}
+.cbtn{width:58px;height:58px;border-radius:50%;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.1);color:#F4F7FB;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:10px;transition:.15s}
+.cbtn:hover{background:rgba(255,255,255,.18)}.cbtn svg{width:20px;height:20px}
+.cbtn.muted{background:#F59E0B;border-color:#F59E0B;color:#fff}
+.cbtn.hang{width:66px;height:66px;background:#EF4444;border-color:#EF4444;box-shadow:0 8px 24px rgba(239,68,68,.35)}
+.cbtn.hang:hover{background:#DC2626}
 </style></head><body>
 <div class="app">
  <div class="top"><div class="brand"><span class="dot"></span>赛博太白 <small>虚拟小智设备 · 官方 xiaozhi.me 云 · 零本地识别模型</small></div>
-  <span class="pill" id="conn">○ 重连中…</span></div>
+  <div class="top-right">
+   <button class="callbtn" id="callBtn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg><span id="callBtnText">通话模式</span></button>
+   <span class="pill" id="conn">○ 重连中…</span>
+  </div></div>
  <div class="body">
   <div class="left">
    <div class="shell" id="shell"><div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
@@ -500,6 +563,21 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
    <div class="chat" id="chat"></div>
   </div>
  </div>
+ <div class="callview" id="callView">
+  <div class="cv-top"><b>赛博太白 · 语音通话</b><span class="cv-timer" id="cvTimer">00:00</span></div>
+  <div class="cv-stage">
+   <div class="cv-orb" id="cvOrb"><svg id="cvFace" viewBox="0 0 120 92"></svg></div>
+   <div class="cv-wave" id="cvWave"></div>
+   <div class="cv-who">赛博太白</div>
+   <div class="cv-state" id="cvState">正在呼叫…</div>
+   <div class="cv-caption" id="cvCaption"></div>
+  </div>
+  <div class="cv-ctrl">
+   <button class="cbtn" id="muteBtn" title="静音"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M23 9l-6 6M17 9l6 6"/></svg><span id="muteTxt">静音</span></button>
+   <button class="cbtn hang" id="hangBtn" title="挂断"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.8 12.8 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L10.68 10.68"/></svg><span>挂断</span></button>
+   <button class="cbtn" id="backBtn" title="返回设备面板"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg><span>返回</span></button>
+  </div>
+ </div>
 </div>
 <script>
 const FACES={
@@ -510,37 +588,77 @@ const FACES={
  happy:'<path d="M24 38 Q34 26 44 38" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M76 38 Q86 26 96 38" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M42 58 Q60 80 78 58" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/>'
 };
 const LABEL={idle:'IDLE · 待机中',listen:'LISTENING · 聆听中',think:'THINKING · 官方云识别',talk:'SPEAKING · 朗读中',happy:'HAPPY · 完成'};
-let seq=0,rec=false;
+let seq=0,rec=false,inCall=false,muted=false,callStart=0,callTick=null,curFace='idle',lvMic=0,lvSpk=0;
 const $=id=>document.getElementById(id);
-function face(k){$('face').innerHTML=FACES[k]||FACES.idle;$('oledLabel').textContent=LABEL[k]||k.toUpperCase()}
+const WAVE_N=18;
+for(let i=0;i<WAVE_N;i++){$('cvWave').appendChild(document.createElement('i'))}
+const bars=[...$('cvWave').children];
+function face(k){curFace=k;$('face').innerHTML=FACES[k]||FACES.idle;$('cvFace').innerHTML=FACES[k]||FACES.idle;$('oledLabel').textContent=LABEL[k]||k.toUpperCase()}
 function sys(t){const d=document.createElement('div');d.className='sys';d.textContent=t;$('chat').appendChild(d);scroll()}
 function msg(who,text){const d=document.createElement('div');d.className='msg '+(String(who).startsWith('我')?'me':'bot');d.innerHTML='<div class="bubble"></div><div class="meta">'+who+'</div>';d.querySelector('.bubble').textContent=text;$('chat').appendChild(d);scroll()}
+function cap(who,text){const d=document.createElement('div');d.className='cv-cap '+(String(who).startsWith('我')?'me':'');d.innerHTML='<small></small><span></span>';d.querySelector('small').textContent=who;d.querySelector('span').textContent=text;$('cvCaption').appendChild(d);$('cvCaption').scrollTop=$('cvCaption').scrollHeight;while($('cvCaption').children.length>30)$('cvCaption').removeChild($('cvCaption').firstChild)}
 function scroll(){$('chat').scrollTop=$('chat').scrollHeight}
 async function post(p,b){return fetch(p,b?{method:'POST'}:{}).then(r=>r.json())}
+function setLevel(v){
+ const n=Math.max(2,Math.round(v*WAVE_N)), t=Date.now();
+ bars.forEach((b,i)=>{b.style.height=(i<n?(6+Math.round(v*26*(0.7+0.3*Math.sin(t/120+i)))):6)+'px';b.style.opacity=i<n?'.95':'.28'});
+ $('cvOrb').style.transform='scale('+(1+Math.min(.06,v*.09))+')';
+ $('cvOrb').style.boxShadow='0 0 '+(20+Math.round(v*70))+'px rgba(124,224,195,'+(0.12+v*.28).toFixed(2)+')';
+}
+function tickTimer(){const s=Math.floor((Date.now()-callStart)/1000);$('cvTimer').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
+function startCall(){
+ if(inCall||$('callBtn').disabled)return;
+ inCall=true;muted=false;
+ $('callView').classList.add('show');$('callBtn').classList.add('live');$('callBtnText').textContent='通话中';
+ $('cvState').textContent='正在呼叫…';$('cvCaption').innerHTML='';$('muteBtn').classList.remove('muted');$('muteTxt').textContent='静音';
+ cap('系统','已接通，直接说话即可，说完会自动识别并朗读回复');
+ callStart=Date.now();tickTimer();callTick=setInterval(tickTimer,1000);
+ post('/call/start',1);
+ setTimeout(()=>{if(inCall)$('cvState').textContent=curFace==='talk'?'赛博太白正在说话':'通话中 · 随时开口'},900);
+}
+function endCall(){
+ if(!inCall)return;
+ inCall=false;
+ post('/call/end',1);
+ clearInterval(callTick);
+ $('callView').classList.remove('show');$('callBtn').classList.remove('live');$('callBtnText').textContent='通话模式';
+ setLevel(0);
+}
 async function poll(){
  try{
   const ev=await post('/events?since='+seq);
   for(const e of ev.events||[]){seq=e.seq;
    if(e.kind==='status')$('status').textContent=e.text;
    else if(e.kind==='face'){face(e.face);if(e.face==='happy'||e.face==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}}
-   else if(e.kind==='chat')msg(e.who,e.text);
+   else if(e.kind==='chat'){msg(e.who,e.text);if(inCall)cap(e.who,e.text)}
+   else if(e.kind==='level'){
+    if(e.who==='mic')lvMic=e.v; else lvSpk=e.v;
+    if(inCall)setLevel(Math.max(lvMic,lvSpk));
+   }
+   else if(e.kind==='call'){if(!e.on&&inCall)endCall()}
+   else if(e.kind==='mute'){muted=e.on;$('muteBtn').classList.toggle('muted',muted);$('muteTxt').textContent=muted?'已静音':'静音'}
    else if(e.kind==='conn'){
     const c=$('conn');c.textContent=e.ok?'● 官方云已连接':'○ 重连中…';c.className='pill'+(e.ok?' on':'');
-    $('mike').disabled=!e.ok;
+    $('mike').disabled=!e.ok;$('callBtn').disabled=!e.ok;
     if(e.ok){
      rec=!!e.stream;$('mike').classList.toggle('rec',rec);
      $('mikeText').textContent=rec?'关闭语音':'开启语音';
-    }else{$('mikeText').textContent='等待连接';$('mike').classList.remove('rec')}
+     if(inCall)$('cvState').textContent='通话中 · 随时开口';
+    }else{$('mikeText').textContent='等待连接';$('mike').classList.remove('rec');if(inCall)$('cvState').textContent='信号重连中…'}
    }
-
    else if(e.kind==='activation'){$('act').style.display='block';$('act').textContent='绑定码：'+e.code+'（xiaozhi.me 控制台添加设备）'}
   }
  }catch(e){}
  setTimeout(poll,400);
 }
 $('mike').onclick=async()=>{if(rec){rec=false;$('mike').classList.remove('rec');$('mikeText').textContent='开启语音';await post('/stream/off',1)}else{rec=true;$('mike').classList.add('rec');$('mikeText').textContent='关闭语音';await post('/stream/on',1)}};
+$('callBtn').onclick=startCall;
+$('hangBtn').onclick=endCall;
+$('backBtn').onclick=endCall;
+$('muteBtn').onclick=()=>post('/call/mute/'+(muted?'off':'on'),1);
 $('reconnect').onclick=()=>post('/reconnect',1);
 sys('点「开启语音」后直接连续说话，无需每次按键，说完自动识别并朗读回复');
+sys('或点右上角「通话模式」进入全屏语音通话界面');
 sys('试试说：「帮我发个消息说我到家了」，或「有没有新消息」');
 poll();
 </script></body></html>'''
@@ -603,6 +721,16 @@ class Handler(BaseHTTPRequestHandler):
         elif p == '/stream/off':
             if dev: dev.set_stream(False)
             self._json({'ok': True})
+        elif p == '/call/start':
+            if dev: dev.set_call(True)
+            self._json({'ok': True})
+        elif p == '/call/end':
+            if dev: dev.set_call(False)
+            self._json({'ok': True})
+        elif p.startswith('/call/mute'):
+            on = p.endswith('/on') or 'on' in self.path
+            if dev: dev.set_mute(on)
+            self._json({'ok': True, 'muted': on})
         elif p == '/reconnect':
             # 主动断开当前 ws，触发保活循环立即重连
             if dev and dev.ws and dev.loop:
