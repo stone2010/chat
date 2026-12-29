@@ -47,11 +47,64 @@
      （官方云人设只在控制台配置，设备协议不提供下发 system prompt 的消息）。
    - 接口：`GET /persona`（返回 persona/presets/voices）、`POST /persona`（保存）。
 
+   **通话模式（原生语音通话体验）**：点「📞 通话」进入沉浸式通话界面，自动开流式语音、接通/挂断提示音、
+   动态表情（思考 / 说话 / 聆听 / 开心）、实时字幕；说话时自动打断（barge-in）TTS 朗读，接近真人通话节奏。
+
+## OpenAI 兼容 API（本地路由 / 可暴露公网）
+
+把这台虚拟设备当作一个标准 OpenAI 兼容模型服务，任何支持 `base_url` 的客户端（OpenAI SDK、LangChain、Dify、Cursor、自定义脚本）都能直接调用：
+
+- `GET /v1/models` — 模型列表（默认 `gpt-4o-mini` 与 `cyber-taobai`）
+- `POST /v1/chat/completions` — 标准请求体，支持 `stream: true`（SSE）与 Bearer 鉴权
+
+点窗口顶部「🔑 API 配置」可查看/复制 API Key、设置上游 OpenAI 兼容端点（填了就标准透传到上游并自动注入人设；不填则回退到本地设备的官方云链路）、查看公网地址并一键复制 curl 示例。
+
+**公网暴露（一键）**：
+
+```bash
+# 终端 1：启动虚拟设备
+python 赛博太白-虚拟设备.py
+# 终端 2：建立公网隧道（或双击 启动公网隧道.bat）
+python 启动公网隧道.py
+```
+
+脚本通过 Serveo SSH 隧道把 `127.0.0.1:8767` 映射到公网 HTTPS 地址，并**自动写入 `_public_url.txt`**，窗口「API 配置」即时显示。
+免费隧道地址每次重连会变化、关闭即失效；公网访问管理接口与 `/v1/*` 均**强制 Bearer 鉴权**（`Authorization: Bearer <api_key>`），防止设备被他人重置或读取 Key。
+
+调用示例（把 `<HOST>` 换成公网地址、`<KEY>` 换成 API Key）：
+
+```bash
+curl https://<HOST>/v1/chat/completions \
+  -H "Authorization: Bearer <KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"cyber-taobai","messages":[{"role":"user","content":"你好"}]}'
+
+# 流式
+curl -N https://<HOST>/v1/chat/completions \
+  -H "Authorization: Bearer <KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"cyber-taobai","stream":true,"messages":[{"role":"user","content":"讲个笑话"}]}'
+```
+
+Python OpenAI SDK：
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="https://<HOST>/v1", api_key="<KEY>")
+print(client.chat.completions.create(
+    model="cyber-taobai",
+    messages=[{"role": "user", "content": "你好"}],
+).choices[0].message.content)
+```
+
+> 公网隧道对「等待首字节」有超时限制，因此两种模式都先立即返回 200 响应头，流式模式下等待期间发 SSE 心跳注释，避免 502。
+> 若要长期稳定地址，建议用自有 Cloudflare 命名隧道或给 Serveo 绑定 SSH Key 保留域名。
+
 ## 协议依据
 
 遵循 `78/xiaozhi-esp32` 的 `docs/websocket.md` 与 `docs/ota.md`：
 - OTA：`POST https://api.tenclass.net/xiaozhi/ota/`，带 `Device-Id` / `Client-Id` / `Activation-Version: 1` 等身份头，返回 `websocket.url` 与 `websocket.token`。
-- WebSocket：`wss://api.tenclass.net/xiaozhi/v1/`，握手带 `Authorization: Bearer <token>`、`Protocol-Version: 1`、`Device-Id`、`Client-Id`；二进制帧为裸 OPUS（上行 16kHz/60ms，下行 24kHz）。
+- WebSocket：`wss://api.tenclass.net/xiaozhi/v1/`，握手带 `Authorization: Bearer <token>`、`Protocol-Version: 1`、`Device-Id`、`Client-Id`；二进制帧为裸 OPUS（上行 16kHz/20ms，下行通常 24kHz/20ms）。
 - 控制消息：`hello` / `listen` / `stt` / `llm` / `tts` / `mcp`（`payload` 为 JSON-RPC 2.0）。`listen state=detect` + `text` 仅用于唤醒词，长文本会被官方云拒绝；文字聊天改用本地 TTS 合成语音后走真实 OPUS 上行链路。
 - 上行 OPUS 帧固定 16kHz/20ms（320 样本，1 帧 1 包匀速发送）；下行通常为 24kHz/20ms。
 - 设备端 MCP 工具：`chat_send_message`、`chat_get_unread`、`chat_latest_messages`，通过已上线的 `chat_device_bridge` SQL RPC 以绑定用户身份收发，限量短文本（会话 ≤12、消息 ≤8、预览 ≤60 字、发送 ≤200 字）。

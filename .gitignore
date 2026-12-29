@@ -21,7 +21,12 @@ android/captures/
 # Capacitor
 **/capacitor-cordova-android-plugins/
 
-# Robot device credentials (contains plaintext device token)
+# Robot device credentials (contains plaintext device token / API key / public tunnel URL)
 robot/赛博太白-设备配置.json
+robot/_public_url.txt
+_public_url.txt
+cloudflared.exe
+bore.exe
+bore.zip
 __pycache__/
 *.pyc

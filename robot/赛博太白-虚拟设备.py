@@ -106,22 +106,29 @@ def gen_identity():
     return {'mac': mac, 'client_id': str(uuid.uuid4())}
 
 
+def gen_api_key():
+    return 'sk-taobai-' + ''.join('%02x' % b for b in os.urandom(12))
+
+
 def load_cfg():
     # 默认全新未绑定身份，不预置已绑定 MAC、也不预置他人 Chat 设备 token
-    base = {**gen_identity(), 'device_token': '', 'persona': dict(DEFAULT_PERSONA)}
+    defaults = {**gen_identity(), 'device_token': '', 'persona': dict(DEFAULT_PERSONA),
+                'api_key': gen_api_key(), 'openai_base_url': '', 'openai_api_key': '',
+                'openai_model': 'gpt-4o-mini'}
+    loaded = {}
     if os.path.exists(CFG_PATH):
         try:
             with open(CFG_PATH, 'r', encoding='utf-8') as f:
-                base.update(json.load(f))
+                loaded = json.load(f)
         except Exception:
-            pass
-    else:
-        with open(CFG_PATH, 'w', encoding='utf-8') as f:
-            json.dump(base, f, ensure_ascii=False, indent=2)
-    # 兼容旧配置：确保 persona 字段存在且完整
-    p = base.get('persona') or {}
-    base['persona'] = {**DEFAULT_PERSONA, **{k: p[k] for k in ('nick', 'prompt', 'voice') if k in p}}
-    return base
+            loaded = {}
+    merged = {**defaults, **loaded}
+    # 兼容旧配置：确保 persona 完整；补齐缺失字段并写回，避免每次生成随机 key 导致鉴权漂移
+    p = merged.get('persona') or {}
+    merged['persona'] = {**DEFAULT_PERSONA, **{k: p[k] for k in ('nick', 'prompt', 'voice') if k in p}}
+    if merged != loaded:
+        save_cfg(merged)
+    return merged
 
 
 def save_cfg(cfg):
@@ -337,6 +344,11 @@ class VirtualDevice:
         self.pending_finalize = False  # 已发 listen stop、等待云端 stt（防重复触发）
         self.text_input_expect = None  # 文本输入触发的 stt 回显，避免聊天区重复上屏
         self.text_busy = False        # 文本合成推送进行中
+        self.detect_pending = False   # 短文本 detect 快通道等待云端确认
+        self.detect_reject = False    # detect 被云端拒绝，需降级到 TTS 链路
+        self.spk_rms = 0.0            # 当前扬声器播放电平（barge-in 回声抑制参考）
+        self.barge_frames = 0         # 通话打断：连续人声帧计数
+        self.last_barge = 0.0         # 上次打断时间（防抖）
         self.in_sr = SR_UP           # 实际输入采样率
         self.in_rs = None            # 输入采样率 != 16kHz 时的重采样器
         self.audio_q = queue.Queue()
@@ -378,6 +390,33 @@ class VirtualDevice:
         if self.loop and now - self.last_level >= 0.08:
             self.last_level = now
             self.hub.push('level', who='mic', v=min(1.0, rms * 12))
+        # 通话打断（barge-in）：AI 朗读时用户开口即可插话，像真人通话一样随时打断
+        if self.call_mode and self.speaking and not self.muted and self.ws and self.loop:
+            # 人声需明显强于扬声器回声，且连续若干帧，避免本机回声误触发
+            is_voice = rms > max(VAD_TH * 5, self.spk_rms * 2.2)
+            self.barge_frames = self.barge_frames + 1 if is_voice else 0
+            if self.barge_frames >= 12 and (now - self.last_barge) > 1.5:
+                self.barge_frames = 0
+                self.last_barge = now
+                self.speaking = False
+                while not self.play_q.empty():
+                    try: self.play_q.get_nowait()
+                    except queue.Empty: break
+                while not self.audio_q.empty():
+                    try: self.audio_q.get_nowait()
+                    except queue.Empty: break
+                def _barge():
+                    async def _do():
+                        try:
+                            await self.ws.send(json.dumps({'type': 'abort', 'session_id': self.sid}))
+                            await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
+                                                           'state': 'start', 'mode': 'auto'}))
+                        except Exception:
+                            pass
+                    asyncio.create_task(_do())
+                self.loop.call_soon_threadsafe(_barge)
+                self.hub.push('face', face='listen')
+                self.hub.push('status', text='已打断，轮到你说话…')
         # 本地 VAD：检测人声起止，停顿时主动让官方云立即出转写（实测 stop 后 0.15s 出 STT）
         if self.stream_on and not self.muted and not self.speaking and not getattr(self, 'text_busy', False):
             if rms > VAD_TH:
@@ -441,8 +480,9 @@ class VirtualDevice:
             if take < len(piece):
                 self.play_q.put_nowait(piece[take:])
         outdata[:, 0] = buf
+        rms = float(np.sqrt(np.mean(buf ** 2))) if got > 0 else 0.0
+        self.spk_rms = rms
         if self.call_mode and got > 0:
-            rms = float(np.sqrt(np.mean(buf ** 2)))
             self.hub.push('level', who='spk', v=min(1.0, rms * 12))
 
     def stop_audio(self):
@@ -608,6 +648,7 @@ class VirtualDevice:
                 t = j.get('type')
                 if t == 'stt':
                     self.pending_finalize = False
+                    self.detect_pending = False
                     txt = j.get('text', '')
                     if self.text_input_expect is not None:
                         # 文本输入触发的 stt 回显，聊天区已上屏「我(文本)」，避免重复气泡
@@ -624,6 +665,7 @@ class VirtualDevice:
                     st = j.get('state')
                     if st == 'start':
                         self.pending_finalize = False
+                        self.detect_pending = False
                         self.text_input_expect = None
                         self.speaking = True
                         # 清空上行积压，避免朗读期间的回声被发送
@@ -664,7 +706,11 @@ class VirtualDevice:
                         await self.ws.send(json.dumps({'type': 'mcp', 'session_id': self.sid,
                                                        'payload': reply}))
                 elif t == 'alert':
-                    self.hub.push('status', text='云提示：' + str(j.get('message', '')))
+                    msg_txt = str(j.get('message', ''))
+                    if 'Detect is only for wake words' in msg_txt or 'do not send long texts' in msg_txt:
+                        self.detect_pending = False
+                        self.detect_reject = True
+                    self.hub.push('status', text='云提示：' + msg_txt)
             else:
                 try:
                     pcm = self.codec.decode(msg)
@@ -724,8 +770,10 @@ class VirtualDevice:
                                for f in c.decode(st) for rf in rs.resample(f)]).astype(np.float32)
 
     def send_text(self, text, label='我(文本)'):
-        """文本与官方云 AI 对话：本地 edge_tts 合成标准语音 → 20ms OPUS 上行 → 官方云 ASR/LLM/MCP/TTS。
-        与真实麦克风语音完全同一条已验证链路，规避 detect 仅接受唤醒词的限制，任意长度问题都能正常回答。"""
+        """文本与官方云 AI 对话，双通道加速：
+        短文本（≤20 字）先试 detect 快通道（实测 ~0.4s 出回复），带看门狗，
+        一旦被拒/超时立即降级到 TTS→OPUS 稳妥链路；长文本直接走稳妥链路。
+        两条链路最终都进官方云 ASR/LLM/MCP/TTS，与真实语音同源。"""
         text = str(text or '').strip()[:400]
         if not text:
             self.hub.push('status', text='请输入要发送的文字')
@@ -739,35 +787,66 @@ class VirtualDevice:
         self.text_busy = True
         self.text_input_expect = text
         self.pending_finalize = False
+        self.detect_pending = False
+        self.detect_reject = False
         self.hub.push('chat', who=label, text=text)
-        self.hub.push('status', text='正在合成语音并发送给官方云…')
         self.hub.push('face', face='think')
         voice = (self.cfg.get('persona') or {}).get('voice') or 'zh-CN-XiaoxiaoNeural'
         def send(msg):
             if self.ws and self.loop:
                 asyncio.run_coroutine_threadsafe(
                     self.ws.send(json.dumps(msg)), self.loop).result(timeout=3)
+        def clear_uplink():
+            if getattr(self, 'speaking', False):
+                send({'type': 'abort', 'session_id': self.sid})
+                self.speaking = False
+            while not self.audio_q.empty():
+                try: self.audio_q.get_nowait()
+                except queue.Empty: break
+        def tts_fallback(reason=''):
+            # 稳妥链路：本地 edge_tts 合成 → 20ms OPUS 上行 → 官方云 ASR/LLM/TTS
+            if reason:
+                self.hub.push('status', text=reason)
+            clear_uplink()
+            send({'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'auto'})
+            self.hub.push('status', text='① 正在合成语音…')
+            pcm = self._tts_to_pcm(text, voice)
+            dur = len(pcm) / SR_UP
+            self.hub.push('status', text='② 正在推送 %0.1fs 语音到官方云…' % dur)
+            n_frames = max(1, int(np.ceil(len(pcm) / FRAME_SAMPLES)))
+            for idx, i in enumerate(range(0, len(pcm), FRAME_SAMPLES)):
+                chunk = pcm[i:i + FRAME_SAMPLES]
+                if len(chunk) < FRAME_SAMPLES:
+                    chunk = np.pad(chunk, (0, FRAME_SAMPLES - len(chunk)))
+                self.audio_q.put_nowait(chunk)
+                if idx == n_frames // 2:
+                    self.hub.push('status', text='② 推送中 50%…')
+                time.sleep(FRAME_MS / 1000.0)
+            self.hub.push('status', text='③ 等待官方云识别与回复…')
+            send({'type': 'listen', 'session_id': self.sid, 'state': 'stop'})
         def run():
             try:
-                # 打断当前朗读，清空上行积压，确保云端处于聆听态
-                if self.speaking:
-                    send({'type': 'abort', 'session_id': self.sid})
-                    self.speaking = False
-                while not self.audio_q.empty():
-                    try: self.audio_q.get_nowait()
-                    except queue.Empty: break
-                send({'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'auto'})
-                pcm = self._tts_to_pcm(text, voice)
-                self.hub.push('status', text='正在推送 %0.1fs 语音到官方云…' % (len(pcm) / SR_UP))
-                for i in range(0, len(pcm), FRAME_SAMPLES):
-                    chunk = pcm[i:i + FRAME_SAMPLES]
-                    if len(chunk) < FRAME_SAMPLES:
-                        chunk = np.pad(chunk, (0, FRAME_SAMPLES - len(chunk)))
-                    self.audio_q.put_nowait(chunk)
-                    time.sleep(FRAME_MS / 1000.0)
-                # 推完主动 listen stop，触发官方云立即出 stt + LLM
-                send({'type': 'listen', 'session_id': self.sid, 'state': 'stop'})
+                # 短文本先试 detect 快通道；人物设定注入等长句直接走稳妥链路
+                if len(text) <= 20 and label == '我(文本)':
+                    clear_uplink()
+                    self.hub.push('status', text='快速发送中…')
+                    self.detect_pending = True
+                    send({'type': 'listen', 'session_id': self.sid, 'state': 'detect', 'text': text})
+                    # 看门狗：1.6s 内 stt/tts start 会清 detect_pending；否则降级
+                    t0 = time.monotonic()
+                    while time.monotonic() - t0 < 1.6 and self.detect_pending and not self.detect_reject:
+                        time.sleep(0.05)
+                    if self.detect_reject:
+                        self.detect_reject = False
+                        tts_fallback('短句快通道受限，改用标准语音通道…')
+                    elif self.detect_pending:
+                        self.detect_pending = False
+                        tts_fallback('快通道未响应，改用标准语音通道…')
+                    # 否则云端已接受（stt/tts 已清 pending），直接结束
+                else:
+                    tts_fallback()
             except Exception as e:
+                self.detect_pending = False
                 self.text_input_expect = None
                 self.hub.push('status', text='文本发送失败：' + str(e)[:150])
             finally:
@@ -775,15 +854,49 @@ class VirtualDevice:
         threading.Thread(target=run, daemon=True).start()
         return True
 
+    def _play_tone(self, notes, step=0.13, amp=0.16):
+        """本地合成柔和提示音（接通/挂断），直接推播放队列，不经云端。"""
+        sr = self.down_sr or SR_UP
+        for freq in notes:
+            n = int(sr * step)
+            t = np.arange(n, dtype=np.float32) / sr
+            env = np.sin(np.pi * t / step) ** 1.2
+            sig = (np.sin(2 * np.pi * freq * t) * env * amp).astype(np.float32)
+            self.play_q.put_nowait(sig)
+
+    def ask(self, text, timeout=45):
+        """同步向官方云链路提问，收集 AI 回复字幕文本返回（API 无上游时的兜底后端）。"""
+        start_seq = hub.seq
+        if not self.send_text(text, label='API 提问'):
+            return ''
+        t0 = time.monotonic()
+        parts = []
+        last_txt = 0.0
+        while time.monotonic() - t0 < timeout:
+            for e in hub.since(start_seq):
+                if e['kind'] == 'chat' and e.get('who') == '赛博太白':
+                    t = str(e.get('text', ''))
+                    if t and t not in parts:
+                        parts.append(t); last_txt = time.monotonic()
+                elif e['kind'] == 'face' and e.get('face') == 'happy' and parts:
+                    return '\n'.join(parts)
+            if parts and time.monotonic() - last_txt > 3.0:
+                break
+            time.sleep(0.2)
+        return '\n'.join(parts)
+
     def set_call(self, on):
-        """进入/退出通话模式：自动开启流式语音并推电平，退出时关闭流式。"""
+        """进入/退出通话模式：自动开启流式语音、推电平、播放接通/挂断提示音。"""
         self.call_mode = on
+        self.barge_frames = 0
         if on:
             self.muted = False
+            self._play_tone([523.25, 659.25])  # C5→E5 柔和上行，接通感
             self.set_stream(True)
             self.hub.push('call', on=True)
         else:
             self.muted = False
+            self._play_tone([587.33, 440.0])   # D5→A4 下行，挂断感
             self.set_stream(False)
             self.hub.push('call', on=False)
 
@@ -976,6 +1089,7 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <div class="app">
  <div class="top"><div class="brand"><span class="dot"></span><span id="brandNick">赛博太白</span> <small>虚拟小智设备 · 官方 xiaozhi.me 云 · 零本地识别模型</small></div>
   <div class="top-right">
+   <button class="persona-btn" id="apiBtn">⌘ API 路由</button>
    <button class="persona-btn" id="personaBtn">⚙ 人物设定</button>
    <button class="callbtn" id="callBtn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg><span id="callBtnText">通话模式</span></button>
    <span class="pill" id="conn">○ 重连中…</span>
@@ -1051,6 +1165,28 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
    <div class="pnote">永久生效（含语音对话）：登录 <a href="https://xiaozhi.me/console/agents" target="_blank" rel="noopener">xiaozhi.me 控制台 → 智能体 → 配置角色</a>，把「角色介绍」替换为上面的人设提示词并保存，重新连接设备即可。当前会话内也可直接点「应用到当前对话」即时体验。</div>
   </div>
  </div>
+ <div class="overlay" id="apiOverlay">
+  <div class="panel">
+   <h3>OpenAI 兼容 API · 本地路由</h3>
+   <div class="sub">标准 <b>/v1/chat/completions</b>（支持流式）与 <b>/v1/models</b>，可被 Cursor、LobeChat、各类 Agent 用 OpenAI SDK 直接接入。已通过公网隧道暴露，务必保管好 API Key。</div>
+   <label>公网地址 / 本地地址</label>
+   <input id="aUrl" readonly>
+   <label>API Key（Bearer）</label>
+   <div style="display:flex;gap:6px"><input id="aKey" readonly><button class="pbtn ghost" id="aCopyKey" style="white-space:nowrap">复制</button><button class="pbtn ghost" id="aRegen" style="white-space:nowrap">重置</button></div>
+   <label>上游 OpenAI 兼容端点（可选，留空则走本机官方云设备链路）</label>
+   <input id="aBase" placeholder="https://api.deepseek.com/v1 或 https://api.openai.com/v1">
+   <label>上游 API Key</label>
+   <input id="aUpKey" placeholder="sk-...">
+   <label>上游模型名</label>
+   <input id="aModel" placeholder="gpt-4o-mini / deepseek-chat">
+   <div class="pbtns">
+    <button class="pbtn primary" id="aSave">保存配置</button>
+    <button class="pbtn ghost" id="aCopyCurl">复制调用示例</button>
+    <button class="pbtn ghost" id="aClose">关闭</button>
+   </div>
+   <div class="pnote" id="aNote">鉴权：请求头加 <b>Authorization: Bearer &lt;API Key&gt;</b>。填了上游则用上游模型（快、支持流式并自动注入人物设定）；留空则由本机虚拟设备经官方 xiaozhi.me 云回答（较慢、需先配对）。公网隧道为临时地址，重启服务后会变化。</div>
+  </div>
+ </div>
 </div>
 <script>
 const FACES={
@@ -1084,7 +1220,7 @@ function startCall(){
  inCall=true;muted=false;
  $('callView').classList.add('show');$('callBtn').classList.add('live');$('callBtnText').textContent='通话中';
  $('cvState').textContent='正在呼叫…';$('cvCaption').innerHTML='';$('muteBtn').classList.remove('muted');$('muteTxt').textContent='静音';
- cap('系统','已接通，直接说话即可，说完会自动识别并朗读回复');
+ cap('系统','已接通，像打电话一样直接说话即可；我说的时候你也可以随时插话打断');
  callStart=Date.now();tickTimer();callTick=setInterval(tickTimer,1000);
  post('/call/start',1);
  setTimeout(()=>{if(inCall)$('cvState').textContent=curFace==='talk'?'赛博太白正在说话':'通话中 · 随时开口'},900);
@@ -1102,7 +1238,12 @@ async function poll(){
   const ev=await post('/events?since='+seq);
   for(const e of ev.events||[]){seq=e.seq;
    if(e.kind==='status')$('status').textContent=e.text;
-   else if(e.kind==='face'){face(e.face);if(e.face==='happy'||e.face==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}}
+   else if(e.kind==='face'){
+    face(e.face);
+    if(inCall){const S={think:'让我想想…',talk:'正在回应你 · 可随时插话',listen:'在听你说…',happy:'好了，随时继续聊',idle:'通话中 · 随时开口'};
+     if(S[e.face])$('cvState').textContent=S[e.face]}
+    if(e.face==='happy'||e.face==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}
+   }
    else if(e.kind==='chat'){msg(e.who,e.text);if(inCall)cap(e.who,e.text)}
    else if(e.kind==='level'){
     if(e.who==='mic'){
@@ -1201,6 +1342,32 @@ $('pCopy').onclick=async()=>{
  catch(e){sys('请手动选中文本框内容复制')}
 };
 loadPersona();
+let apiCfg={};
+async function loadApiCfg(){
+ try{
+  apiCfg=await fetch('/api/config').then(x=>x.json());
+  $('aKey').value=apiCfg.api_key||'';
+  $('aBase').value=apiCfg.openai_base_url||'';
+  $('aUpKey').value=apiCfg.openai_api_key||'';
+  $('aModel').value=apiCfg.openai_model||'gpt-4o-mini';
+  const base=(apiCfg.public_url||location.origin).replace(/\/$/,'');
+  $('aUrl').value=base+'/v1/chat/completions';
+ }catch(e){}
+}
+$('apiBtn').onclick=()=>{$('apiOverlay').classList.add('show');loadApiCfg()};
+$('aClose').onclick=()=>$('apiOverlay').classList.remove('show');
+$('apiOverlay').onclick=e=>{if(e.target===$('apiOverlay'))$('apiOverlay').classList.remove('show')};
+$('aCopyKey').onclick=async()=>{try{await navigator.clipboard.writeText($('aKey').value);sys('API Key 已复制')}catch(e){}};
+$('aRegen').onclick=async()=>{const r=await post('/api/config',{regen_key:1});$('aKey').value=r.api_key;sys('API Key 已重置')};
+$('aSave').onclick=async()=>{
+ await post('/api/config',{openai_base_url:$('aBase').value.trim(),openai_api_key:$('aUpKey').value.trim(),openai_model:$('aModel').value.trim()});
+ sys('API 路由配置已保存');
+};
+$('aCopyCurl').onclick=async()=>{
+ const url=$('aUrl').value,key=$('aKey').value;
+ const cur='curl '+url+' \\\n  -H "Authorization: Bearer '+key+'" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"gpt-4o-mini","messages":[{"role":"user","content":"你好"}]}\'';
+ try{await navigator.clipboard.writeText(cur);sys('curl 调用示例已复制')}catch(e){}
+};
 $('selftestBtn').onclick=async()=>{
  $('selftestBtn').disabled=true;$('selftestBtn').textContent='自测中…';
  const r=await post('/selftest',1);
@@ -1239,6 +1406,8 @@ poll();
 hub = EventHub()
 dev = None
 dev_lock = threading.Lock()
+PUBLIC_URL = ''  # 公网隧道地址，由启动脚本写入文件供前端读取
+PUBLIC_URL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_public_url.txt')
 
 
 def start_device():
@@ -1260,6 +1429,139 @@ def start_device():
         threading.Thread(target=run, daemon=True).start()
 
 
+def api_authorized(handler):
+    """OpenAI 兼容接口的 Bearer 鉴权（公网暴露必须）。"""
+    cfg = load_cfg()
+    key = cfg.get('api_key') or ''
+    auth = handler.headers.get('Authorization', '')
+    token = auth[7:].strip() if auth.startswith('Bearer ') else ''
+    return bool(key) and token == key
+
+
+def api_upstream():
+    cfg = load_cfg()
+    return (cfg.get('openai_base_url') or '').strip().rstrip('/'), (cfg.get('openai_api_key') or '').strip(), \
+        (cfg.get('openai_model') or 'gpt-4o-mini').strip()
+
+
+def handle_openai(handler, path):
+    """OpenAI 标准格式路由：/v1/models、/v1/chat/completions（支持 stream）。"""
+    if not api_authorized(handler):
+        handler._json({'error': {'message': 'Invalid API key', 'type': 'invalid_request_error'}}, 401)
+        return True
+    if path == '/v1/models' and handler.command == 'GET':
+        _, _, model = api_upstream()
+        handler._json({'object': 'list', 'data': [
+            {'id': model, 'object': 'model', 'created': int(time.time()), 'owned_by': 'cyber-taobai'},
+            {'id': 'cyber-taobai', 'object': 'model', 'created': int(time.time()), 'owned_by': 'cyber-taobai'},
+        ]})
+        return True
+    if path == '/v1/chat/completions' and handler.command == 'POST':
+        try:
+            n = int(handler.headers.get('Content-Length', '0'))
+            body = json.loads(handler.rfile.read(n).decode('utf-8')) if n else {}
+        except Exception:
+            handler._json({'error': {'message': 'Invalid JSON body'}}, 400)
+            return True
+        messages = body.get('messages') or []
+        stream = bool(body.get('stream'))
+        base, up_key, model = api_upstream()
+        persona = load_cfg().get('persona') or DEFAULT_PERSONA
+        sys_prompt = '你是%s。%s' % (persona.get('nick', '赛博太白'), persona.get('prompt', ''))
+        # 注入赛博太白人设作为默认 system（若调用方未给 system）
+        if not any(m.get('role') == 'system' for m in messages):
+            messages = [{'role': 'system', 'content': sys_prompt}] + list(messages)
+        payload = {**body, 'model': body.get('model') or model, 'messages': messages, 'stream': stream}
+        # 有上游：标准 OpenAI 兼容转发（原样透传，含流式 SSE）
+        if base:
+            _forward_upstream(handler, base, up_key, payload, stream)
+            return True
+        # 无上游：回退到本地虚拟设备的官方云链路
+        user_text = ''
+        for m in reversed(messages):
+            if m.get('role') == 'user':
+                user_text = m.get('content') or ''
+                if isinstance(user_text, list):
+                    user_text = '\n'.join(str(p.get('text', '')) for p in user_text if isinstance(p, dict))
+                break
+        cid = 'chatcmpl-' + uuid.uuid4().hex[:12]
+        created = int(time.time())
+        fallback = '（设备尚未连上官方云或未完成配对，请在虚拟设备窗口检查连接 / 配置上游 API）'
+        if stream:
+            # 立即回 200 + SSE 头，等待期间发心跳注释，避免公网隧道空闲超时（502）
+            handler._sse_start()
+            box = {}
+            def _worker():
+                box['reply'] = dev.ask(str(user_text)[:400]) if dev else ''
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            while t.is_alive():
+                handler.wfile.write(b': keepalive\n\n')
+                handler.wfile.flush()
+                t.join(2.0)
+            reply = box.get('reply') or fallback
+            chunk = {'id': cid, 'object': 'chat.completion.chunk', 'created': created,
+                     'model': payload['model'], 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': reply}, 'finish_reason': None}]}
+            handler._sse_write(chunk)
+            end = {'id': cid, 'object': 'chat.completion.chunk', 'created': created,
+                   'model': payload['model'], 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}
+            handler._sse_write(end)
+            handler._sse_done()
+        else:
+            # 先回 200 头再等待回复，避免公网隧道等待首字节超时（502）
+            handler._json_start()
+            reply = dev.ask(str(user_text)[:400]) if dev else ''
+            if not reply:
+                reply = fallback
+            handler._json_body({'id': cid, 'object': 'chat.completion', 'created': created, 'model': payload['model'],
+                                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': reply}, 'finish_reason': 'stop'}],
+                                'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}})
+        return True
+    if path.startswith('/v1/'):
+        handler._json({'error': {'message': 'Not found', 'type': 'invalid_request_error'}}, 404)
+        return True
+    return False
+
+
+def _forward_upstream(handler, base, up_key, payload, stream):
+    """转发到上游 OpenAI 兼容端点 /chat/completions。"""
+    url = base + '/chat/completions'
+    headers = {'Content-Type': 'application/json'}
+    if up_key:
+        headers['Authorization'] = 'Bearer ' + up_key
+    req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            if stream:
+                handler.send_response(200)
+                handler.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                handler.send_header('Cache-Control', 'no-cache')
+                handler.send_header('Connection', 'close')
+                handler.end_headers()
+                handler.close_connection = True
+                while True:
+                    line = r.readline()
+                    if not line:
+                        break
+                    handler.wfile.write(line)
+                    handler.wfile.flush()
+            else:
+                raw = r.read()
+                handler.send_response(200)
+                handler.send_header('Content-Type', 'application/json; charset=utf-8')
+                handler.send_header('Content-Length', str(len(raw)))
+                handler.end_headers()
+                handler.wfile.write(raw)
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        handler.send_response(e.code)
+        handler.send_header('Content-Type', 'application/json; charset=utf-8')
+        handler.end_headers()
+        handler.wfile.write(raw)
+    except Exception as e:
+        handler._json({'error': {'message': 'Upstream error: ' + str(e)[:200]}}, 502)
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         b = json.dumps(obj, ensure_ascii=False).encode()
@@ -1270,7 +1572,52 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _json_start(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.close_connection = True
+
+    def _json_body(self, obj):
+        self.wfile.write(json.dumps(obj, ensure_ascii=False).encode('utf-8'))
+        self.wfile.flush()
+
+    def _sse_start(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.close_connection = True
+
+    def _sse_write(self, obj):
+        self.wfile.write(('data: ' + json.dumps(obj, ensure_ascii=False) + '\n\n').encode('utf-8'))
+        self.wfile.flush()
+
+    def _sse_done(self):
+        self.wfile.write(b'data: [DONE]\n\n')
+        self.wfile.flush()
+
+    def _from_public(self):
+        host = self.headers.get('Host', '')
+        return host and not host.startswith('127.0.0.1') and not host.startswith('localhost')
+
+    def _public_guard(self):
+        """公网隧道访问管理接口时也要求 Bearer 鉴权，防止设备被他人重置/读取 Key。"""
+        if self._from_public() and not api_authorized(self):
+            self._json({'error': {'message': 'Invalid API key', 'type': 'invalid_request_error'}}, 401)
+            return False
+        return True
+
     def do_GET(self):
+        p = self.path.split('?')[0]
+        if p.startswith('/v1/'):
+            if handle_openai(self, p):
+                return
+        if p != '/' and not self._public_guard():
+            return
         if self.path.startswith('/events'):
             n = 0
             if 'since=' in self.path:
@@ -1284,6 +1631,15 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith('/persona'):
             cur = (dev.cfg.get('persona') if dev else None) or dict(DEFAULT_PERSONA)
             self._json({'persona': cur, 'presets': PERSONA_PRESETS, 'voices': TTS_VOICES})
+        elif self.path.startswith('/api/config'):
+            cfg = load_cfg()
+            pub = PUBLIC_URL or os.environ.get('TAOBAI_PUBLIC_URL', '')
+            if not pub and os.path.exists(PUBLIC_URL_FILE):
+                try: pub = open(PUBLIC_URL_FILE, encoding='utf-8').read().strip()
+                except Exception: pass
+            self._json({'api_key': cfg.get('api_key') or '', 'openai_base_url': cfg.get('openai_base_url') or '',
+                        'openai_api_key': cfg.get('openai_api_key') or '', 'openai_model': cfg.get('openai_model') or 'gpt-4o-mini',
+                        'public_url': pub})
         else:
             b = HTML.encode('utf-8')
             self.send_response(200)
@@ -1294,6 +1650,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = self.path.split('?')[0]
+        if p.startswith('/v1/'):
+            if handle_openai(self, p):
+                return
+        if not self._public_guard():
+            return
         if p == '/stream/on':
             if dev: dev.set_stream(True)
             self._json({'ok': True})
@@ -1353,6 +1714,22 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 body = {}
             self._json({'ok': True, 'persona': save_persona(body)})
+        elif p == '/api/config':
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
+            except Exception:
+                body = {}
+            cfg = load_cfg()
+            for k in ('api_key', 'openai_base_url', 'openai_api_key', 'openai_model'):
+                if k in body:
+                    cfg[k] = str(body[k]).strip()
+            if body.get('regen_key'):
+                cfg['api_key'] = gen_api_key()
+            save_cfg(cfg)
+            if dev:
+                for k in ('api_key', 'openai_base_url', 'openai_api_key', 'openai_model'):
+                    dev.cfg[k] = cfg[k]
+            self._json({'ok': True, 'api_key': cfg['api_key']})
         elif p == '/persona/apply':
             # 把自定义人设作为会话内角色设定注入当前官方云对话，立即生效
             cur = (dev.cfg.get('persona') if dev else None) or dict(DEFAULT_PERSONA)
