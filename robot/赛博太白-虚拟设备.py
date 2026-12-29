@@ -35,8 +35,10 @@ CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '赛博太�
 PORT = 8767
 
 SR_UP = 16000
-FRAME_MS = 60
+FRAME_MS = 20          # 小智标准 20ms 帧：每帧 320 样本 → 1 个 OPUS 包匀速发送，避免 60ms 帧突发 3 包造成服务端抖动
 FRAME_SAMPLES = int(SR_UP * FRAME_MS / 1000)
+VAD_SILENCE_MS = 480   # 本地 VAD 断句阈值：说完停顿这么久就主动让云端立即出转写
+VAD_TH = 0.0012        # 本地 VAD 人声能量阈值（原始信号，高于 1.5e-5 底噪约 80 倍）
 
 TOOLS = [
     {
@@ -118,6 +120,55 @@ def bridge_call(device_token, action, args=None):
         return json.loads(r.read().decode())
 
 
+def list_input_devices():
+    """列出所有可输入设备，供 UI 自检/切换（不同设备电平可能差几个数量级）。"""
+    out = []
+    for i, d in enumerate(sd.query_devices()):
+        if d['max_input_channels'] > 0:
+            out.append({'id': i, 'name': d['name'],
+                        'api': sd.query_hostapis(d['hostapi'])['name'],
+                        'sr': int(d['default_samplerate']), 'channels': d['max_input_channels']})
+    return out
+
+
+def open_input_sr(device=None):
+    """返回打开该输入设备应使用的采样率：优先 16kHz，不支持则回退设备原生采样率。"""
+    try:
+        sr = int(sd.query_devices(device)['default_samplerate']) if device is not None else SR_UP
+    except Exception:
+        sr = SR_UP
+    for cand in (SR_UP, sr):
+        try:
+            st = sd.InputStream(device=device, samplerate=cand, channels=1, dtype='float32')
+            st.close()
+            return cand
+        except Exception:
+            continue
+    return None
+
+
+def probe_input(device=None, dur=0.35):
+    """探测某个输入设备的实时电平，返回 rms/peak 与是否有有效信号。"""
+    recs = []
+    def cb(indata, n, ts, s):
+        recs.append(indata.copy())
+    sr = open_input_sr(device)
+    if not sr:
+        return {'ok': False, 'rms': 0.0, 'peak': 0.0, 'err': 'device cannot be opened'}
+    try:
+        st = sd.InputStream(device=device, samplerate=sr, channels=1, dtype='float32',
+                            blocksize=int(sr * 0.04), callback=cb)
+        st.start(); time.sleep(dur); st.stop(); st.close()
+        if not recs:
+            return {'ok': False, 'rms': 0.0, 'peak': 0.0, 'err': 'no data'}
+        x = np.concatenate(recs)
+        rms = float(np.sqrt(np.mean(x ** 2)))
+        peak = float(np.max(np.abs(x)))
+        return {'ok': True, 'sr': sr, 'rms': rms, 'peak': peak, 'signal': rms > 0.0005}
+    except Exception as e:
+        return {'ok': False, 'rms': 0.0, 'peak': 0.0, 'err': str(e)[:120]}
+
+
 class OpusCodec:
     """上行编码固定 16kHz/FRAME_SAMPLES；下行 libopus 恒定输出 48kHz s16，
     必须经 AudioResampler 归一化到 [-1,1] 浮点并重采样到 down_sr，否则声音是
@@ -138,12 +189,12 @@ class OpusCodec:
         if len(pcm) < self.up_fs:
             pcm = np.pad(pcm, (0, self.up_fs - len(pcm)))
         pcm = pcm[:self.up_fs]
-        # 轻量上行增益：声音偏小时适度放大，提升云端 ASR 识别率；底噪门控避免干扰 VAD
+        # 上行增益：把偏小的人声归一化到目标电平，提升云端 ASR 识别率；底噪门控避免干扰 VAD
         rms = float(np.sqrt(np.mean(pcm * pcm)))
-        if rms < 0.0005:
+        if rms < 0.0004:
             pcm = np.zeros_like(pcm)
-        elif rms < 0.08:
-            pcm = np.clip(pcm * min(8.0, 0.08 / rms), -1.0, 1.0)
+        elif rms < 0.12:
+            pcm = np.clip(pcm * min(30.0, 0.12 / rms), -1.0, 1.0)
         af = av.AudioFrame.from_ndarray(pcm.reshape(1, -1).astype(np.float32),
                                         format='fltp', layout='mono')
         af.sample_rate = SR_UP; af.pts = self.pts; self.pts += self.up_fs
@@ -194,6 +245,15 @@ class VirtualDevice:
         self.call_mode = False       # 通话模式（开启后才推 mic/spk 电平）
         self.last_level = 0.0        # 电平事件节流时间戳
         self.activation = ''
+        # 本地 VAD + 实时转写状态
+        self.mic_rms = 0.0           # 当前麦克风原始电平（自检用）
+        self.vad_speaking = False    # 本地 VAD 是否检测到人在说话
+        self.vad_last_voice = 0.0    # 最近一次检测到人声的时间戳
+        self.vad_sent = False        # 本轮是否已有音频上行（避免静音时误触发 stop）
+        self.selftest_busy = False   # 一键语音自测进行中
+        self.pending_finalize = False  # 已发 listen stop、等待云端 stt（防重复触发）
+        self.in_sr = SR_UP           # 实际输入采样率
+        self.in_rs = None            # 输入采样率 != 16kHz 时的重采样器
         self.audio_q = queue.Queue()
         self.play_q = queue.Queue()
         self.stream_in = None
@@ -203,28 +263,83 @@ class VirtualDevice:
     # ---------- 音频 ----------
     def start_audio(self):
         self.codec = OpusCodec(self.down_sr)
-        self.stream_in = sd.InputStream(samplerate=SR_UP, channels=1, dtype='float32',
-                                        blocksize=FRAME_SAMPLES, callback=self._mic_cb)
-        self.stream_in.start()
+        in_dev = self.cfg.get('input_device')
+        self.in_sr = open_input_sr(in_dev) or SR_UP
+        self.in_rs = av.AudioResampler(format='fltp', layout='mono', rate=SR_UP) if self.in_sr != SR_UP else None
+        in_bs = int(self.in_sr * FRAME_MS / 1000)
+        try:
+            self.stream_in = sd.InputStream(samplerate=self.in_sr, channels=1, dtype='float32',
+                                            blocksize=in_bs, callback=self._mic_cb, device=in_dev)
+            self.stream_in.start()
+        except Exception:
+            self.in_sr = open_input_sr(None) or SR_UP
+            self.in_rs = av.AudioResampler(format='fltp', layout='mono', rate=SR_UP) if self.in_sr != SR_UP else None
+            in_bs = int(self.in_sr * FRAME_MS / 1000)
+            self.stream_in = sd.InputStream(samplerate=self.in_sr, channels=1, dtype='float32',
+                                            blocksize=in_bs, callback=self._mic_cb)
+            self.stream_in.start()
+            self.hub.push('status', text='指定输入设备不可用，已回退默认麦克风')
         self.stream_out = sd.OutputStream(samplerate=self.down_sr, channels=1, dtype='float32',
                                          blocksize=int(self.down_sr * FRAME_MS / 1000),
                                          callback=self._spk_cb)
         self.stream_out.start()
 
     def _mic_cb(self, indata, frames, cbtime, status):
-        # 通话模式下节流推送麦克风电平，用于通话界面声波动画
-        if self.call_mode and self.loop:
-            now = time.monotonic()
-            if now - self.last_level >= 0.08:
-                self.last_level = now
-                rms = float(np.sqrt(np.mean(indata[:, 0] ** 2)))
-                self.hub.push('level', who='mic', v=min(1.0, rms * 12))
+        x = indata[:, 0]
+        rms = float(np.sqrt(np.mean(x * x)))
+        self.mic_rms = rms
+        now = time.monotonic()
+        # 常驻麦克风电平（节流 80ms）：主面板与通话界面都能实时看到麦克风是否进声
+        if self.loop and now - self.last_level >= 0.08:
+            self.last_level = now
+            self.hub.push('level', who='mic', v=min(1.0, rms * 12))
+        # 本地 VAD：检测人声起止，停顿时主动让官方云立即出转写（实测 stop 后 0.15s 出 STT）
+        if self.stream_on and not self.muted and not self.speaking:
+            if rms > VAD_TH:
+                self.vad_last_voice = now
+                self.vad_sent = True
+                if not self.vad_speaking:
+                    self.vad_speaking = True
+                    self.hub.push('vad', on=True)
+            elif self.vad_speaking and (now - self.vad_last_voice) >= VAD_SILENCE_MS / 1000.0:
+                self.vad_speaking = False
+                if self.vad_sent and not self.pending_finalize and self.ws and self.loop:
+                    self.vad_sent = False
+                    self.pending_finalize = True
+                    self.loop.call_soon_threadsafe(lambda: asyncio.create_task(self._finalize_utterance()))
         # 静音或流式关闭、或正在播放 TTS 时不采集上行，避免本机扬声器回声被云端误识别
         if not self.muted and self.stream_on and not self.speaking and self.ws and self.loop:
             try:
-                self.loop.call_soon_threadsafe(self.audio_q.put_nowait, indata[:, 0].copy())
+                up = x
+                if self.in_rs is not None:
+                    af = av.AudioFrame.from_ndarray(x.reshape(1, -1).astype(np.float32),
+                                                    format='fltp', layout='mono')
+                    af.sample_rate = self.in_sr
+                    parts = [rf.to_ndarray().reshape(-1).astype(np.float32)
+                             for rf in self.in_rs.resample(af)]
+                    if parts:
+                        up = np.concatenate(parts)
+                self.loop.call_soon_threadsafe(self.audio_q.put_nowait, up.copy())
             except Exception:
                 pass
+
+    async def _finalize_utterance(self):
+        """本地 VAD 断句：发 listen stop 让官方云立即返回 STT，随后恢复 auto 聆听。"""
+        try:
+            if not self.running or not self.ws or not self.stream_on or self.speaking:
+                self.pending_finalize = False
+                return
+            await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid, 'state': 'stop'}))
+            self.hub.push('status', text='正在转写…')
+            # 兜底：若 8s 内未进入 TTS（TTS start 会清 pending_finalize），自动恢复聆听避免卡住
+            await asyncio.sleep(8.0)
+            if self.pending_finalize and self.running and self.ws and self.stream_on and not self.speaking:
+                self.pending_finalize = False
+                await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
+                                               'state': 'start', 'mode': 'auto'}))
+                self.hub.push('face', face='listen')
+        except Exception:
+            self.pending_finalize = False
 
     def _spk_cb(self, outdata, frames, cbtime, status):
         n = frames
@@ -352,6 +467,9 @@ class VirtualDevice:
                         self.connected = False
                         self.stream_on = False
                         self.speaking = False
+                        self.pending_finalize = False
+                        self.vad_speaking = False
+                        self.vad_sent = False
                         self.ws = None
                         send_task.cancel(); recv_task.cancel()
                         self.stop_audio()
@@ -390,14 +508,18 @@ class VirtualDevice:
                     continue
                 t = j.get('type')
                 if t == 'stt':
+                    self.pending_finalize = False
+                    txt = j.get('text', '')
                     self.hub.push('face', face='think')
-                    self.hub.push('chat', who='我(语音)', text=j.get('text', ''))
-                    self.hub.push('status', text='官方云识别：' + j.get('text', ''))
+                    self.hub.push('chat', who='我(语音)', text=txt)
+                    self.hub.push('transcript', text=txt)
+                    self.hub.push('status', text='官方云识别：' + txt)
                 elif t == 'llm':
                     self.hub.push('face', face='happy')
                 elif t == 'tts':
                     st = j.get('state')
                     if st == 'start':
+                        self.pending_finalize = False
                         self.speaking = True
                         # 清空上行积压，避免朗读期间的回声被发送
                         while not self.audio_q.empty():
@@ -463,12 +585,65 @@ class VirtualDevice:
                 except queue.Empty: break
         self.hub.push('mute', on=on)
 
+    def selftest(self, text='帮我发一条消息说我到家了'):
+        """一键语音转写自测：用合成语音走真实上行链路（Opus→官方云），验证转写功能本身。
+        不依赖物理麦克风，用于区分「麦克风硬件/系统无信号」与「转写链路故障」。"""
+        if self.selftest_busy:
+            self.hub.push('status', text='语音自测进行中，请稍候…')
+            return
+        if not self.connected or not self.ws:
+            self.hub.push('status', text='语音自测失败：尚未连上官方云')
+            return
+        self.selftest_busy = True
+        prev_stream = self.want_stream
+        self.hub.push('status', text='语音自测：正在合成测试语音…')
+        def send(msg):
+            if self.ws and self.loop:
+                asyncio.run_coroutine_threadsafe(
+                    self.ws.send(json.dumps(msg)), self.loop).result(timeout=3)
+        def run():
+            try:
+                import edge_tts
+                # 先确保云端处于聆听态（自测不依赖用户先点「开启语音」）
+                send({'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'auto'})
+                tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_selftest.mp3')
+                asyncio.run(edge_tts.Communicate(text, 'zh-CN-XiaoxiaoNeural').save(tmp))
+                c = av.container.open(tmp); st = c.streams.audio[0]
+                rs = av.AudioResampler(format='fltp', layout='mono', rate=SR_UP)
+                pcm = np.concatenate([rf.to_ndarray().reshape(-1)
+                                      for f in c.decode(st) for rf in rs.resample(f)]).astype(np.float32)
+                try: os.remove(tmp)
+                except Exception: pass
+                self.hub.push('status', text='语音自测：正在推送 %0.1fs 测试语音到官方云…' % (len(pcm) / SR_UP))
+                # 直接把 PCM 注入真实上行队列，走 _sender → OpusCodec.encode → 官方云
+                for i in range(0, len(pcm), FRAME_SAMPLES):
+                    chunk = pcm[i:i + FRAME_SAMPLES]
+                    if len(chunk) < FRAME_SAMPLES:
+                        chunk = np.pad(chunk, (0, FRAME_SAMPLES - len(chunk)))
+                    self.audio_q.put_nowait(chunk)
+                    time.sleep(FRAME_MS / 1000.0)
+                # 推完主动发 listen stop，触发官方云立即返回 stt（实测 0.15s）
+                send({'type': 'listen', 'session_id': self.sid, 'state': 'stop'})
+                time.sleep(1.5)
+                # 若用户原本开着流式，恢复云端聆听；原本关闭则保持关闭
+                if prev_stream:
+                    send({'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'auto'})
+            except Exception as e:
+                self.hub.push('status', text='语音自测异常：' + str(e)[:150])
+            finally:
+                self.selftest_busy = False
+        threading.Thread(target=run, daemon=True).start()
+
     def set_stream(self, on):
         """打开/关闭流式语音：打开后 listen mode=auto 持续推流，云端 VAD 自动断句。"""
         self.want_stream = on
         if not self.ws or not self.sid or not self.connected or self.stream_on == on:
             return
         self.stream_on = on
+        if not on:
+            self.pending_finalize = False
+            self.vad_speaking = False
+            self.vad_sent = False
         if on:
             self.speaking = False
             self.hub.push('face', face='listen')
@@ -510,6 +685,16 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 .mike svg{width:22px;height:22px}
 .status{font-size:11px;color:var(--muted);line-height:1.5;min-height:32px}
 .act{font-size:11px;color:var(--brand);font-weight:600;display:none}
+.micmeter{width:100%;max-width:240px;font-size:10px;color:var(--muted)}
+.micmeter .bar{height:6px;border-radius:99px;background:#EAEAE8;margin:5px 0 4px;overflow:hidden}
+.micmeter .bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#22C55E,#F59E0B,#EF4444);transition:width .08s}
+.micmeter .row{display:flex;justify-content:space-between;align-items:center}
+.micmeter .warn{color:#DC2626;font-weight:600}
+.micmeter select{width:100%;margin-top:6px;font-size:10px;padding:4px 6px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink)}
+.selftest{border:1px solid #D8F3E5;background:#F0FDF6;color:#15803D;border-radius:8px;padding:5px 10px;font-size:11px;font-weight:600;cursor:pointer}
+.selftest:hover{background:#DCFCE7}.selftest:disabled{opacity:.5;cursor:not-allowed}
+.vadbar{font-size:10px;font-weight:600;color:var(--brand);padding:3px 9px;border-radius:999px;background:#EFF4FF;display:none}
+.vadbar.on{display:inline-block;background:#DCFCE7;color:#15803D}
 .hw{margin-top:auto;font-size:10px;color:#A1A1AA;line-height:1.8;text-align:left;width:100%}
 .right{flex:1;min-width:0;display:flex;flex-direction:column}
 .rhead{display:flex;align-items:center;justify-content:space-between;padding:13px 18px;border-bottom:1px solid var(--line);background:#FCFBF8}
@@ -555,11 +740,16 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
    <div class="shell" id="shell"><div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
     <button class="mike" id="mike" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg><span id="mikeText">等待连接</span></button>
     <div class="status" id="status">正在连接官方云…</div><div class="act" id="act"></div>
+    <div class="micmeter"><div class="row"><span>麦克风输入电平</span><span id="micLv">—</span></div>
+     <div class="bar"><i id="micBar"></i></div>
+     <div class="row"><span id="micHint">说话时条应跳动</span></div>
+     <select id="micDev" title="切换输入设备"></select>
+    </div>
    </div>
-   <div class="hw">主控：ESP32-S3（模拟）<br>麦克风：INMP441（本机声卡）<br>喇叭：MAX98357A（本机声卡）<br>语音算力：官方云（免费）</div>
+   <div class="hw">主控：ESP32-S3（模拟）<br>麦克风：本机声卡（可选设备）<br>喇叭：MAX98357A（本机声卡）<br>语音算力：官方云（免费）</div>
   </div>
   <div class="right">
-   <div class="rhead"><b>语音对话与聊天收发</b><button id="reconnect">重连</button></div>
+   <div class="rhead"><b>实时转写与聊天</b><div style="display:flex;align-items:center;gap:8px"><span class="vadbar" id="vadBar">● 聆听中</span><button class="selftest" id="selftestBtn">语音自测</button><button id="reconnect">重连</button></div></div>
    <div class="chat" id="chat"></div>
   </div>
  </div>
@@ -632,9 +822,16 @@ async function poll(){
    else if(e.kind==='face'){face(e.face);if(e.face==='happy'||e.face==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}}
    else if(e.kind==='chat'){msg(e.who,e.text);if(inCall)cap(e.who,e.text)}
    else if(e.kind==='level'){
-    if(e.who==='mic')lvMic=e.v; else lvSpk=e.v;
+    if(e.who==='mic'){
+     lvMic=e.v;
+     $('micBar').style.width=Math.min(100,Math.round(lvMic*100))+'%';
+     $('micLv').textContent=lvMic>0.004?'● 有输入':'○ 静音';
+     $('micLv').style.color=lvMic>0.004?'#15803D':'#DC2626';
+    } else lvSpk=e.v;
     if(inCall)setLevel(Math.max(lvMic,lvSpk));
    }
+   else if(e.kind==='vad'){$('vadBar').classList.toggle('on',!!e.on);$('vadBar').textContent=e.on?'● 正在聆听…':'○ 转写中…'}
+   else if(e.kind==='transcript'){$('vadBar').classList.remove('on')}
    else if(e.kind==='call'){if(!e.on&&inCall)endCall()}
    else if(e.kind==='mute'){muted=e.on;$('muteBtn').classList.toggle('muted',muted);$('muteTxt').textContent=muted?'已静音':'静音'}
    else if(e.kind==='conn'){
@@ -644,22 +841,46 @@ async function poll(){
      rec=!!e.stream;$('mike').classList.toggle('rec',rec);
      $('mikeText').textContent=rec?'关闭语音':'开启语音';
      if(inCall)$('cvState').textContent='通话中 · 随时开口';
-    }else{$('mikeText').textContent='等待连接';$('mike').classList.remove('rec');if(inCall)$('cvState').textContent='信号重连中…'}
+    }else{$('mikeText').textContent='等待连接';$('mike').classList.remove('rec');$('vadBar').classList.remove('on');if(inCall)$('cvState').textContent='信号重连中…'}
    }
    else if(e.kind==='activation'){$('act').style.display='block';$('act').textContent='绑定码：'+e.code+'（xiaozhi.me 控制台添加设备）'}
   }
  }catch(e){}
- setTimeout(poll,400);
+ setTimeout(poll,200);
 }
 $('mike').onclick=async()=>{if(rec){rec=false;$('mike').classList.remove('rec');$('mikeText').textContent='开启语音';await post('/stream/off',1)}else{rec=true;$('mike').classList.add('rec');$('mikeText').textContent='关闭语音';await post('/stream/on',1)}};
 $('callBtn').onclick=startCall;
 $('hangBtn').onclick=endCall;
 $('backBtn').onclick=endCall;
 $('muteBtn').onclick=()=>post('/call/mute/'+(muted?'off':'on'),1);
-$('reconnect').onclick=()=>post('/reconnect',1);
-sys('点「开启语音」后直接连续说话，无需每次按键，说完自动识别并朗读回复');
-sys('或点右上角「通话模式」进入全屏语音通话界面');
-sys('试试说：「帮我发个消息说我到家了」，或「有没有新消息」');
+ $('reconnect').onclick=()=>post('/reconnect',1);
+$('selftestBtn').onclick=async()=>{
+ $('selftestBtn').disabled=true;$('selftestBtn').textContent='自测中…';
+ const r=await post('/selftest',1);
+ setTimeout(()=>{$('selftestBtn').disabled=false;$('selftestBtn').textContent='语音自测'},4500);
+};
+async function loadMics(){
+ try{
+  const r=await fetch('/mic/devices').then(x=>x.json());
+  const sel=$('micDev');sel.innerHTML='';
+  const opt=document.createElement('option');opt.value='';opt.textContent='默认麦克风（系统）';
+  sel.appendChild(opt);
+  for(const d of r.devices||[]){
+   const o=document.createElement('option');o.value=d.id;
+   o.textContent='#'+d.id+' '+d.name.slice(0,32)+' ('+d.sr+'Hz)';
+   sel.appendChild(o);
+  }
+  if(r.current!==null&&r.current!==undefined)sel.value=String(r.current);
+  sel.onchange=async()=>{
+   const p=await post('/mic/select'+(sel.value!==''?'?id='+sel.value:''),1);
+   sys('已切换输入设备：'+(p.probe&&p.probe.signal?'检测到有效信号':'仍无信号，请检查系统麦克风权限'));
+  };
+ }catch(e){}
+}
+loadMics();
+sys('实时转写：开启语音后直接说话，说完停顿 0.5s 立即上屏转写文字');
+sys('若麦克风电平一直为「静音」，请切换下方输入设备或在 Windows 设置开启麦克风权限');
+sys('也可点右上角「语音自测」：用内置测试语音验证真实转写链路是否正常');
 poll();
 </script></body></html>'''
 
@@ -705,6 +926,10 @@ class Handler(BaseHTTPRequestHandler):
                 try: n = int(self.path.split('since=')[1].split('&')[0])
                 except Exception: n = 0
             self._json({'events': hub.since(n)})
+        elif self.path.startswith('/mic/devices'):
+            cur = dev.cfg.get('input_device') if dev else None
+            self._json({'devices': list_input_devices(), 'current': cur,
+                        'mic_rms': dev.mic_rms if dev else 0.0})
         else:
             b = HTML.encode('utf-8')
             self.send_response(200)
@@ -741,6 +966,36 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 start_device()
             self._json({'ok': True})
+        elif p == '/selftest':
+            if dev:
+                text = '帮我发一条消息说我到家了'
+                if 'text=' in self.path:
+                    import urllib.parse
+                    t = urllib.parse.unquote(self.path.split('text=')[1].split('&')[0])
+                    if t.strip(): text = t.strip()[:60]
+                dev.selftest(text)
+            self._json({'ok': True})
+        elif p == '/mic/probe':
+            # 探测指定设备（或当前设备）0.35s 电平，判断是否有有效输入信号
+            dev_id = None
+            try: dev_id = int(self.path.split('id=')[1].split('&')[0])
+            except Exception: pass
+            self._json(probe_input(dev_id))
+        elif p == '/mic/select':
+            # 切换输入设备并立即重启音频采集
+            try:
+                dev_id = int(self.path.split('id=')[1].split('&')[0])
+                probe = probe_input(dev_id)
+                if dev:
+                    dev.cfg['input_device'] = dev_id
+                    with open(CFG_PATH, 'w', encoding='utf-8') as f:
+                        json.dump(dev.cfg, f, ensure_ascii=False, indent=2)
+                    if dev.connected:
+                        dev.stop_audio()
+                        dev.start_audio()
+                self._json({'ok': True, 'device': dev_id, 'probe': probe})
+            except Exception as e:
+                self._json({'ok': False, 'err': str(e)[:120]})
         else:
             self._json({'ok': False}, 404)
 
