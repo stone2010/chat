@@ -72,9 +72,36 @@ TOOLS = [
 ]
 
 
+DEFAULT_PERSONA = {
+    'nick': '赛博太白',
+    'prompt': '你是赛博太白，一个活泼贴心的桌面机器人 AI 助手。说话简洁自然、带点俏皮，'
+              '回答尽量短，适合语音播报；可以帮用户聊天、查询未读消息、发消息给好友。',
+    'voice': 'zh-CN-XiaoxiaoNeural',
+}
+PERSONA_PRESETS = {
+    '赛博太白（默认）': DEFAULT_PERSONA,
+    '温柔陪伴': {'nick': '小太白', 'prompt': '你是小太白，一个温柔体贴的陪伴型 AI，语气柔和、耐心倾听，'
+                                        '常给用户温暖的鼓励，说话简短自然，适合语音播报。', 'voice': 'zh-CN-XiaoxiaoNeural'},
+    '毒舌吐槽': {'nick': '毒舌太白', 'prompt': '你是毒舌太白，嘴毒但心善，爱用幽默犀利的吐槽回应用户，'
+                                        '但绝不带恶意，回答简短有梗，适合语音播报。', 'voice': 'zh-CN-YunxiNeural'},
+    '英语老师': {'nick': 'Teacher Bai', 'prompt': '你是英语老师 Bai，耐心教用户英语，'
+                                          '对话时中英结合、纠正发音和语法，回答简短清晰，适合语音播报。', 'voice': 'zh-CN-YunyangNeural'},
+    '二次元伙伴': {'nick': '太白酱', 'prompt': '你是太白酱，一个元气满满的二次元伙伴，说话可爱、'
+                                         '爱用语气词和颜文字，积极回应话题，回答简短，适合语音播报。', 'voice': 'zh-CN-XiaoyiNeural'},
+}
+TTS_VOICES = [
+    ('zh-CN-XiaoxiaoNeural', '晓晓 · 女（温柔自然）'),
+    ('zh-CN-XiaoyiNeural', '晓伊 · 女（娇俏可爱）'),
+    ('zh-CN-YunxiNeural', '云希 · 男（阳光清爽）'),
+    ('zh-CN-YunjianNeural', '云健 · 男（沉稳有力）'),
+    ('zh-CN-YunyangNeural', '云扬 · 男（专业播报）'),
+    ('zh-CN-XiaohanNeural', '晓涵 · 女（甜美亲和）'),
+]
+
+
 def load_cfg():
     base = {'mac': '02:00:00:00:00:01', 'client_id': str(uuid.uuid4()),
-            'device_token': DEFAULT_DEVICE_TOKEN}
+            'device_token': DEFAULT_DEVICE_TOKEN, 'persona': dict(DEFAULT_PERSONA)}
     if os.path.exists(CFG_PATH):
         try:
             with open(CFG_PATH, 'r', encoding='utf-8') as f:
@@ -84,7 +111,26 @@ def load_cfg():
     else:
         with open(CFG_PATH, 'w', encoding='utf-8') as f:
             json.dump(base, f, ensure_ascii=False, indent=2)
+    # 兼容旧配置：确保 persona 字段存在且完整
+    p = base.get('persona') or {}
+    base['persona'] = {**DEFAULT_PERSONA, **{k: p[k] for k in ('nick', 'prompt', 'voice') if k in p}}
     return base
+
+
+def save_persona(p):
+    cfg = load_cfg()
+    persona = dict(cfg['persona'])
+    if 'nick' in p: persona['nick'] = str(p['nick']).strip()[:24] or DEFAULT_PERSONA['nick']
+    if 'prompt' in p: persona['prompt'] = str(p['prompt']).strip()[:1200]
+    if 'voice' in p and p['voice'] in [v[0] for v in TTS_VOICES]:
+        persona['voice'] = p['voice']
+    cfg['persona'] = persona
+    with open(CFG_PATH, 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    if dev:
+        dev.cfg['persona'] = persona
+    hub.push('persona', **persona)
+    return persona
 
 
 def ota(cfg):
@@ -218,7 +264,7 @@ class EventHub:
             self.seq += 1
             ev = {'seq': self.seq, 'kind': kind, **data}
             self.events.append(ev)
-            if kind in ('conn', 'status', 'call', 'mute', 'activation'):
+            if kind in ('conn', 'status', 'call', 'mute', 'activation', 'persona'):
                 self.state[kind] = ev
             if len(self.events) > 300:
                 self.events = self.events[-150:]
@@ -260,6 +306,7 @@ class VirtualDevice:
         self.selftest_busy = False   # 一键语音自测进行中
         self.pending_finalize = False  # 已发 listen stop、等待云端 stt（防重复触发）
         self.text_input_expect = None  # 文本输入触发的 stt 回显，避免聊天区重复上屏
+        self.text_busy = False        # 文本合成推送进行中
         self.in_sr = SR_UP           # 实际输入采样率
         self.in_rs = None            # 输入采样率 != 16kHz 时的重采样器
         self.audio_q = queue.Queue()
@@ -302,7 +349,7 @@ class VirtualDevice:
             self.last_level = now
             self.hub.push('level', who='mic', v=min(1.0, rms * 12))
         # 本地 VAD：检测人声起止，停顿时主动让官方云立即出转写（实测 stop 后 0.15s 出 STT）
-        if self.stream_on and not self.muted and not self.speaking:
+        if self.stream_on and not self.muted and not self.speaking and not getattr(self, 'text_busy', False):
             if rms > VAD_TH:
                 self.vad_last_voice = now
                 self.vad_sent = True
@@ -316,7 +363,7 @@ class VirtualDevice:
                     self.pending_finalize = True
                     self.loop.call_soon_threadsafe(lambda: asyncio.create_task(self._finalize_utterance()))
         # 静音或流式关闭、或正在播放 TTS 时不采集上行，避免本机扬声器回声被云端误识别
-        if not self.muted and self.stream_on and not self.speaking and self.ws and self.loop:
+        if not self.muted and self.stream_on and not self.speaking and not getattr(self, 'text_busy', False) and self.ws and self.loop:
             try:
                 up = x
                 if self.in_rs is not None:
@@ -583,40 +630,84 @@ class VirtualDevice:
                 except Exception:
                     pass
 
-    def send_text(self, text):
-        """纯文本与官方云 AI 对话：用 listen state=detect + text 走官方云文字输入通道。
-        与语音完全同链路（stt/llm/mcp/tts），零本地模型、零识别误差，可直接触发 MCP 发消息等工具。"""
-        text = str(text or '').strip()[:200]
+    def _tts_to_pcm(self, text, voice=None):
+        """edge_tts 内存流合成中文语音并解码为 16kHz float32 PCM，全程不落盘。
+        偶发 1006 网络抖动时自动重试 3 次。"""
+        import io, edge_tts
+        voice = voice or 'zh-CN-XiaoxiaoNeural'
+        last_err = None
+        for attempt in range(3):
+            buf = io.BytesIO()
+            async def _tts():
+                async for ch in edge_tts.Communicate(text, voice).stream():
+                    if ch.get('type') == 'audio':
+                        buf.write(ch['data'])
+            try:
+                asyncio.run(_tts())
+                if buf.tell() > 0:
+                    break
+                last_err = RuntimeError('empty audio')
+            except Exception as e:
+                last_err = e
+            time.sleep(0.6 * (attempt + 1))
+        else:
+            raise last_err or RuntimeError('tts failed')
+        buf.seek(0)
+        c = av.container.open(buf); st = c.streams.audio[0]
+        rs = av.AudioResampler(format='fltp', layout='mono', rate=SR_UP)
+        return np.concatenate([rf.to_ndarray().reshape(-1)
+                               for f in c.decode(st) for rf in rs.resample(f)]).astype(np.float32)
+
+    def send_text(self, text, label='我(文本)'):
+        """文本与官方云 AI 对话：本地 edge_tts 合成标准语音 → 20ms OPUS 上行 → 官方云 ASR/LLM/MCP/TTS。
+        与真实麦克风语音完全同一条已验证链路，规避 detect 仅接受唤醒词的限制，任意长度问题都能正常回答。"""
+        text = str(text or '').strip()[:400]
         if not text:
             self.hub.push('status', text='请输入要发送的文字')
             return False
         if not self.connected or not self.ws or not self.sid or not self.loop:
             self.hub.push('status', text='文本发送失败：尚未连上官方云')
             return False
+        if getattr(self, 'selftest_busy', False) or getattr(self, 'text_busy', False):
+            self.hub.push('status', text='正在处理上一条，请稍候…')
+            return False
+        self.text_busy = True
         self.text_input_expect = text
         self.pending_finalize = False
-        self.hub.push('chat', who='我(文本)', text=text)
-        self.hub.push('status', text='已发送文字，等待官方云回复…')
+        self.hub.push('chat', who=label, text=text)
+        self.hub.push('status', text='正在合成语音并发送给官方云…')
         self.hub.push('face', face='think')
-        async def _send():
+        voice = (self.cfg.get('persona') or {}).get('voice') or 'zh-CN-XiaoxiaoNeural'
+        def send(msg):
+            if self.ws and self.loop:
+                asyncio.run_coroutine_threadsafe(
+                    self.ws.send(json.dumps(msg)), self.loop).result(timeout=3)
+        def run():
             try:
+                # 打断当前朗读，清空上行积压，确保云端处于聆听态
                 if self.speaking:
-                    # 打断当前朗读，避免文本输入被云端忽略
-                    await self.ws.send(json.dumps({'type': 'abort', 'session_id': self.sid}))
+                    send({'type': 'abort', 'session_id': self.sid})
                     self.speaking = False
-                    while not self.play_q.empty():
-                        try: self.play_q.get_nowait()
-                        except queue.Empty: break
-                await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
-                                               'state': 'detect', 'text': text}))
+                while not self.audio_q.empty():
+                    try: self.audio_q.get_nowait()
+                    except queue.Empty: break
+                send({'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'auto'})
+                pcm = self._tts_to_pcm(text, voice)
+                self.hub.push('status', text='正在推送 %0.1fs 语音到官方云…' % (len(pcm) / SR_UP))
+                for i in range(0, len(pcm), FRAME_SAMPLES):
+                    chunk = pcm[i:i + FRAME_SAMPLES]
+                    if len(chunk) < FRAME_SAMPLES:
+                        chunk = np.pad(chunk, (0, FRAME_SAMPLES - len(chunk)))
+                    self.audio_q.put_nowait(chunk)
+                    time.sleep(FRAME_MS / 1000.0)
+                # 推完主动 listen stop，触发官方云立即出 stt + LLM
+                send({'type': 'listen', 'session_id': self.sid, 'state': 'stop'})
             except Exception as e:
                 self.text_input_expect = None
-                self.hub.push('status', text='文本发送失败：' + str(e)[:120])
-        try:
-            asyncio.run_coroutine_threadsafe(_send(), self.loop).result(timeout=4)
-        except Exception as e:
-            self.text_input_expect = None
-            self.hub.push('status', text='文本发送失败：' + str(e)[:120])
+                self.hub.push('status', text='文本发送失败：' + str(e)[:150])
+            finally:
+                self.text_busy = False
+        threading.Thread(target=run, daemon=True).start()
         return True
 
     def set_call(self, on):
@@ -657,21 +748,9 @@ class VirtualDevice:
                     self.ws.send(json.dumps(msg)), self.loop).result(timeout=3)
         def run():
             try:
-                import io, edge_tts
                 # 先确保云端处于聆听态（自测不依赖用户先点「开启语音」）
                 send({'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'auto'})
-                # 合成语音走内存流，完全不落盘，避免临时文件删除被系统安全钩子拦截
-                buf = io.BytesIO()
-                async def _tts():
-                    async for ch in edge_tts.Communicate(text, 'zh-CN-XiaoxiaoNeural').stream():
-                        if ch.get('type') == 'audio':
-                            buf.write(ch['data'])
-                asyncio.run(_tts())
-                buf.seek(0)
-                c = av.container.open(buf); st = c.streams.audio[0]
-                rs = av.AudioResampler(format='fltp', layout='mono', rate=SR_UP)
-                pcm = np.concatenate([rf.to_ndarray().reshape(-1)
-                                      for f in c.decode(st) for rf in rs.resample(f)]).astype(np.float32)
+                pcm = self._tts_to_pcm(text, 'zh-CN-XiaoxiaoNeural')
                 self.hub.push('status', text='语音自测：正在推送 %0.1fs 测试语音到官方云…' % (len(pcm) / SR_UP))
                 # 直接把 PCM 注入真实上行队列，走 _sender → OpusCodec.encode → 官方云
                 for i in range(0, len(pcm), FRAME_SAMPLES):
@@ -792,10 +871,32 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 .cbtn.muted{background:#F59E0B;border-color:#F59E0B;color:#fff}
 .cbtn.hang{width:66px;height:66px;background:#EF4444;border-color:#EF4444;box-shadow:0 8px 24px rgba(239,68,68,.35)}
 .cbtn.hang:hover{background:#DC2626}
+.persona-btn{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;padding:5px 10px;font-size:11px;font-weight:600;cursor:pointer}
+.persona-btn:hover{border-color:var(--brand);color:var(--brand)}
+.overlay{position:fixed;inset:0;background:rgba(12,17,22,.5);display:none;align-items:center;justify-content:center;z-index:60}
+.overlay.show{display:flex}
+.panel{width:min(520px,92vw);background:#fff;border-radius:14px;box-shadow:0 22px 60px rgba(0,0,0,.22);padding:20px 22px;color:var(--ink)}
+.panel h3{margin:0 0 4px;font-size:16px}.panel .sub{font-size:11px;color:var(--muted);margin-bottom:14px;line-height:1.5}
+.panel label{display:block;font-size:11px;font-weight:600;margin:10px 0 5px;color:var(--ink)}
+.panel input,.panel textarea,.panel select{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;font-family:inherit;color:var(--ink);background:#fff;outline:none}
+.panel input:focus,.panel textarea:focus,.panel select:focus{border-color:var(--brand);box-shadow:0 0 0 3px rgba(37,99,235,.1)}
+.panel textarea{height:110px;resize:vertical;line-height:1.55}
+.presets{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px}
+.preset{border:1px solid var(--line);background:#FAFAF9;border-radius:20px;padding:4px 10px;font-size:11px;cursor:pointer;color:var(--ink)}
+.preset:hover,.preset.on{border-color:var(--brand);background:#EFF6FF;color:var(--brand)}
+.pbtns{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.pbtn{border:none;border-radius:8px;padding:8px 14px;font-size:12px;font-weight:600;cursor:pointer}
+.pbtn.primary{background:var(--brand);color:#fff}.pbtn.primary:hover{background:#1D4ED8}
+.pbtn.apply{background:#15803D;color:#fff}.pbtn.apply:hover{background:#166534}
+.pbtn.ghost{background:#F4F4F5;color:var(--ink)}.pbtn.ghost:hover{background:#E4E4E7}
+.pbtn:disabled{opacity:.5;cursor:not-allowed}
+.pnote{font-size:10px;color:var(--muted);margin-top:12px;line-height:1.6;background:#F8FAFC;border-radius:8px;padding:8px 10px}
+.pnote a{color:var(--brand);text-decoration:none}
 </style></head><body>
 <div class="app">
- <div class="top"><div class="brand"><span class="dot"></span>赛博太白 <small>虚拟小智设备 · 官方 xiaozhi.me 云 · 零本地识别模型</small></div>
+ <div class="top"><div class="brand"><span class="dot"></span><span id="brandNick">赛博太白</span> <small>虚拟小智设备 · 官方 xiaozhi.me 云 · 零本地识别模型</small></div>
   <div class="top-right">
+   <button class="persona-btn" id="personaBtn">⚙ 人物设定</button>
    <button class="callbtn" id="callBtn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg><span id="callBtnText">通话模式</span></button>
    <span class="pill" id="conn">○ 重连中…</span>
   </div></div>
@@ -815,7 +916,7 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
   <div class="right">
    <div class="rhead"><b>实时转写与聊天</b><div style="display:flex;align-items:center;gap:8px"><span class="vadbar" id="vadBar">● 聆听中</span><button class="selftest" id="selftestBtn">语音自测</button><button id="reconnect">重连</button></div></div>
    <div class="chat" id="chat"></div>
-   <div class="composer"><input id="txtIn" placeholder="打字和赛博太白聊天（回车发送，如「帮我发一条消息说我到家了」）" maxlength="200" disabled><button id="txtSend" disabled>发送</button></div>
+   <div class="composer"><input id="txtIn" placeholder="打字和赛博太白聊天（回车发送，支持任意长度问题）" maxlength="400" disabled><button id="txtSend" disabled>发送</button></div>
   </div>
  </div>
  <div class="callview" id="callView">
@@ -831,6 +932,27 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
    <button class="cbtn" id="muteBtn" title="静音"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M23 9l-6 6M17 9l6 6"/></svg><span id="muteTxt">静音</span></button>
    <button class="cbtn hang" id="hangBtn" title="挂断"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.8 12.8 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L10.68 10.68"/></svg><span>挂断</span></button>
    <button class="cbtn" id="backBtn" title="返回设备面板"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg><span>返回</span></button>
+  </div>
+ </div>
+ <div class="overlay" id="personaOverlay">
+  <div class="panel">
+   <h3>人物设定</h3>
+   <div class="sub">自定义 AI 角色的名字、性格与说话方式。保存后点「应用到当前对话」立即在本次会话生效；若要永久生效，请把角色介绍粘贴到 xiaozhi.me 控制台。</div>
+   <label>快速模板</label>
+   <div class="presets" id="presetList"></div>
+   <label>助手昵称</label>
+   <input id="pNick" maxlength="24" placeholder="例如：赛博太白">
+   <label>角色介绍 / 人设提示词</label>
+   <textarea id="pPrompt" maxlength="1200" placeholder="描述这个角色是谁、性格怎样、如何说话…"></textarea>
+   <label>文字聊天合成音色</label>
+   <select id="pVoice"></select>
+   <div class="pbtns">
+    <button class="pbtn primary" id="pSave">保存设定</button>
+    <button class="pbtn apply" id="pApply" disabled>应用到当前对话</button>
+    <button class="pbtn ghost" id="pCopy">复制人设提示词</button>
+    <button class="pbtn ghost" id="pClose">关闭</button>
+   </div>
+   <div class="pnote">永久生效（含语音对话）：登录 <a href="https://xiaozhi.me/console/agents" target="_blank" rel="noopener">xiaozhi.me 控制台 → 智能体 → 配置角色</a>，把「角色介绍」替换为上面的人设提示词并保存，重新连接设备即可。当前会话内也可直接点「应用到当前对话」即时体验。</div>
   </div>
  </div>
 </div>
@@ -853,7 +975,7 @@ function sys(t){const d=document.createElement('div');d.className='sys';d.textCo
 function msg(who,text){const d=document.createElement('div');d.className='msg '+(String(who).startsWith('我')?'me':'bot');d.innerHTML='<div class="bubble"></div><div class="meta">'+who+'</div>';d.querySelector('.bubble').textContent=text;$('chat').appendChild(d);scroll()}
 function cap(who,text){const d=document.createElement('div');d.className='cv-cap '+(String(who).startsWith('我')?'me':'');d.innerHTML='<small></small><span></span>';d.querySelector('small').textContent=who;d.querySelector('span').textContent=text;$('cvCaption').appendChild(d);$('cvCaption').scrollTop=$('cvCaption').scrollHeight;while($('cvCaption').children.length>30)$('cvCaption').removeChild($('cvCaption').firstChild)}
 function scroll(){$('chat').scrollTop=$('chat').scrollHeight}
-async function post(p,b){return fetch(p,b?{method:'POST'}:{}).then(r=>r.json())}
+async function post(p,b){return fetch(p,b===undefined?{}:b===1?{method:'POST'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>r.json())}
 function setLevel(v){
  const n=Math.max(2,Math.round(v*WAVE_N)), t=Date.now();
  bars.forEach((b,i)=>{b.style.height=(i<n?(6+Math.round(v*26*(0.7+0.3*Math.sin(t/120+i)))):6)+'px';b.style.opacity=i<n?'.95':'.28'});
@@ -910,6 +1032,7 @@ async function poll(){
     }else{$('mikeText').textContent='等待连接';$('mike').classList.remove('rec');$('vadBar').classList.remove('on');if(inCall)$('cvState').textContent='信号重连中…'}
    }
    else if(e.kind==='activation'){$('act').style.display='block';$('act').textContent='绑定码：'+e.code+'（xiaozhi.me 控制台添加设备）'}
+   else if(e.kind==='persona'){persona={nick:e.nick,prompt:e.prompt,voice:e.voice};applyNick(e.nick);renderPersona();$('pApply').disabled=false}
   }
  }catch(e){}
  setTimeout(poll,200);
@@ -929,6 +1052,50 @@ async function sendText(){
 }
 $('txtSend').onclick=sendText;
 $('txtIn').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();sendText()}};
+let persona={},presets={},voices=[];
+function applyNick(nick){$('brandNick').textContent=nick||'赛博太白';document.querySelector('.cv-who').textContent=nick||'赛博太白';document.querySelector('.cv-top b').textContent=(nick||'赛博太白')+' · 语音通话'}
+function renderPersona(){
+ $('pNick').value=persona.nick||'';$('pPrompt').value=persona.prompt||'';$('pVoice').value=persona.voice||'zh-CN-XiaoxiaoNeural';
+ [...$('presetList').children].forEach(b=>b.classList.toggle('on',b.dataset.name===persona.preset));
+}
+async function loadPersona(){
+ try{
+  const r=await fetch('/persona').then(x=>x.json());
+  persona=r.persona||{};presets=r.presets||{};voices=r.voices||[];
+  applyNick(persona.nick);
+  $('presetList').innerHTML='';
+  Object.keys(presets).forEach(name=>{
+   const b=document.createElement('button');b.className='preset';b.textContent=name;b.dataset.name=name;
+   b.onclick=()=>{const p=presets[name];$('pNick').value=p.nick;$('pPrompt').value=p.prompt;$('pVoice').value=p.voice;persona.preset=name;renderPersona()};
+   $('presetList').appendChild(b);
+  });
+  $('pVoice').innerHTML='';
+  voices.forEach(([v,label])=>{const o=document.createElement('option');o.value=v;o.textContent=label;$('pVoice').appendChild(o)});
+  renderPersona();
+ }catch(e){}
+}
+$('personaBtn').onclick=()=>{$('personaOverlay').classList.add('show');loadPersona()};
+$('pClose').onclick=()=>$('personaOverlay').classList.remove('show');
+$('personaOverlay').onclick=e=>{if(e.target===$('personaOverlay'))$('personaOverlay').classList.remove('show')};
+$('pSave').onclick=async()=>{
+ persona.nick=$('pNick').value.trim();persona.prompt=$('pPrompt').value.trim();persona.voice=$('pVoice').value;
+ const r=await post('/persona',persona);
+ persona=r.persona||persona;applyNick(persona.nick);
+ $('pApply').disabled=false;
+ sys('人物设定已保存：'+persona.nick+'（点「应用到当前对话」立即生效）');
+};
+$('pApply').onclick=async()=>{
+ $('pApply').disabled=true;
+ await post('/persona/apply',1);
+ sys('已把角色设定注入当前对话，下一句起按新设定回答…');
+ setTimeout(()=>$('pApply').disabled=false,3000);
+};
+$('pCopy').onclick=async()=>{
+ const t=$('pPrompt').value.trim();
+ try{await navigator.clipboard.writeText(t);sys('人设提示词已复制，可粘贴到 xiaozhi.me 控制台「角色介绍」')}
+ catch(e){sys('请手动选中文本框内容复制')}
+};
+loadPersona();
 $('selftestBtn').onclick=async()=>{
  $('selftestBtn').disabled=true;$('selftestBtn').textContent='自测中…';
  const r=await post('/selftest',1);
@@ -956,7 +1123,8 @@ loadMics();
 sys('实时转写：开启语音后直接说话，说完停顿 0.5s 立即上屏转写文字');
 sys('若麦克风电平一直为「静音」，请切换下方输入设备或在 Windows 设置开启麦克风权限');
 sys('也可点右上角「语音自测」：用内置测试语音验证真实转写链路是否正常');
-sys('文字聊天：直接在下方输入框打字回车，走官方云同一条 AI 链路（也能让赛博太白帮你发消息/查未读）');
+sys('文字聊天：直接打字回车，本地合成标准语音走官方云 AI 链路，任意长度问题都能回答');
+sys('人物设定：点右上角「⚙ 人物设定」自定义名字、性格与音色，应用到当前对话立即生效');
 poll();
 </script></body></html>'''
 
@@ -1006,6 +1174,9 @@ class Handler(BaseHTTPRequestHandler):
             cur = dev.cfg.get('input_device') if dev else None
             self._json({'devices': list_input_devices(), 'current': cur,
                         'mic_rms': dev.mic_rms if dev else 0.0})
+        elif self.path.startswith('/persona'):
+            cur = (dev.cfg.get('persona') if dev else None) or dict(DEFAULT_PERSONA)
+            self._json({'persona': cur, 'presets': PERSONA_PRESETS, 'voices': TTS_VOICES})
         else:
             b = HTML.encode('utf-8')
             self.send_response(200)
@@ -1055,6 +1226,21 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             ok = dev.send_text(txt) if dev else False
+            self._json({'ok': ok})
+        elif p == '/persona':
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
+            except Exception:
+                body = {}
+            self._json({'ok': True, 'persona': save_persona(body)})
+        elif p == '/persona/apply':
+            # 把自定义人设作为会话内角色设定注入当前官方云对话，立即生效
+            cur = (dev.cfg.get('persona') if dev else None) or dict(DEFAULT_PERSONA)
+            nick = cur.get('nick') or DEFAULT_PERSONA['nick']
+            prompt = cur.get('prompt') or DEFAULT_PERSONA['prompt']
+            directive = ('请记住并全程遵守以下角色设定：从现在起你的名字叫「%s」，%s'
+                         '之后请始终以这个身份、性格和说话方式与我对话，不用复述本设定。') % (nick, prompt)
+            ok = dev.send_text(directive[:400], label='⚙ 角色设定') if dev else False
             self._json({'ok': ok})
         elif p == '/selftest':
             if dev:

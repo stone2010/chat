@@ -38,17 +38,25 @@
    实测延时（2.88s 语音）：说完约 1.1s 出 STT，TTS 首帧几乎同步，工具调用约 +7s 完成。
    再点「关闭语音」停止流式聆听。
 
-   **文字聊天（无需麦克风）**：右侧聊天区底部可直接打字回车发送，走官方云同一条 AI 链路
-   （`listen state=detect` 携带 `text`，官方云文字输入通道），零本地识别、零识别误差，
-   同样会触发设备端 MCP 工具并朗读回复。例如输入「帮我查一下有没有未读消息」、
-   「帮我发一条消息说我到家了」。接口为 `POST /text?text=<内容>`。
+   **文字聊天（无需麦克风）**：右侧聊天区底部可直接打字回车发送，支持任意长度问题。
+   注意：官方云 `listen state=detect` 只接受唤醒词短文本（长文本会回 `Detect is only for wake words, do not send long texts.` 被拒），
+   因此文字聊天改为**本地 edge_tts 合成标准语音 → 20ms OPUS 上行 → 官方云 ASR/LLM/MCP/TTS**，
+   与真实麦克风语音同一条已验证链路，长问题也能完整回答，并同样触发设备端 MCP 工具、朗读回复。
+   接口为 `POST /text?text=<内容>`（≤400 字）。
+
+   **人物设定（自定义角色）**：点顶部「⚙ 人物设定」可自定义助手昵称、角色介绍（人设提示词）、
+   文字合成音色，内置 5 个快速模板，保存到本地 `赛博太白-设备配置.json` 的 `persona` 字段。
+   - 「应用到当前对话」（`POST /persona/apply`）把人设作为会话内角色设定注入官方云，立即生效；
+   - 永久生效（含语音对话）：点「复制人设提示词」后粘贴到 `xiaozhi.me` 控制台 → 智能体 → 配置角色 → 角色介绍并保存
+     （官方云人设只在控制台配置，设备协议不提供下发 system prompt 的消息）。
+   - 接口：`GET /persona`（返回 persona/presets/voices）、`POST /persona`（保存）。
 
 ## 协议依据
 
 遵循 `78/xiaozhi-esp32` 的 `docs/websocket.md` 与 `docs/ota.md`：
 - OTA：`POST https://api.tenclass.net/xiaozhi/ota/`，带 `Device-Id` / `Client-Id` / `Activation-Version: 1` 等身份头，返回 `websocket.url` 与 `websocket.token`。
 - WebSocket：`wss://api.tenclass.net/xiaozhi/v1/`，握手带 `Authorization: Bearer <token>`、`Protocol-Version: 1`、`Device-Id`、`Client-Id`；二进制帧为裸 OPUS（上行 16kHz/60ms，下行 24kHz）。
-- 控制消息：`hello` / `listen` / `stt` / `llm` / `tts` / `mcp`（`payload` 为 JSON-RPC 2.0）。文字聊天用 `listen` 的 `state=detect` + `text` 字段（官方云文字输入通道）。
+- 控制消息：`hello` / `listen` / `stt` / `llm` / `tts` / `mcp`（`payload` 为 JSON-RPC 2.0）。`listen state=detect` + `text` 仅用于唤醒词，长文本会被官方云拒绝；文字聊天改用本地 TTS 合成语音后走真实 OPUS 上行链路。
 - 上行 OPUS 帧固定 16kHz/20ms（320 样本，1 帧 1 包匀速发送）；下行通常为 24kHz/20ms。
 - 设备端 MCP 工具：`chat_send_message`、`chat_get_unread`、`chat_latest_messages`，通过已上线的 `chat_device_bridge` SQL RPC 以绑定用户身份收发，限量短文本（会话 ≤12、消息 ≤8、预览 ≤60 字、发送 ≤200 字）。
 
