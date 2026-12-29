@@ -118,20 +118,32 @@ def bridge_call(device_token, action, args=None):
 
 
 class OpusCodec:
-    """上行编码固定 16kHz/FRAME_SAMPLES，下行解码用服务器下发的采样率，二者互不干扰。"""
+    """上行编码固定 16kHz/FRAME_SAMPLES；下行 libopus 恒定输出 48kHz s16，
+    必须经 AudioResampler 归一化到 [-1,1] 浮点并重采样到 down_sr，否则声音是
+    32768 倍削波噪音 + 2 倍速变调。"""
     def __init__(self, down_sr, frame_ms=FRAME_MS):
         self.down_sr = down_sr
         self.up_fs = int(SR_UP * frame_ms / 1000)  # 上行 960 样本（16kHz·60ms）
         self.enc = av.codec.Codec('libopus', 'w').create()
         self.enc.format = 'fltp'; self.enc.layout = 'mono'; self.enc.sample_rate = SR_UP
+        # libopus 解码器输出固定 48kHz / s16，用 resampler 统一归一化 + 重采样
         self.dec = av.codec.Codec('libopus', 'r').create()
-        self.dec.format = 'fltp'; self.dec.layout = 'mono'; self.dec.sample_rate = down_sr
+        self.dec.format = 'fltp'; self.dec.layout = 'mono'; self.dec.sample_rate = 48000
+        self.rs = av.AudioResampler(format='fltp', layout='mono', rate=down_sr)
         self.pts = 0
 
     def encode(self, pcm):
+        pcm = np.asarray(pcm, dtype=np.float32)
         if len(pcm) < self.up_fs:
             pcm = np.pad(pcm, (0, self.up_fs - len(pcm)))
-        af = av.AudioFrame.from_ndarray(pcm[:self.up_fs].reshape(1, -1).astype(np.float32),
+        pcm = pcm[:self.up_fs]
+        # 轻量上行增益：声音偏小时适度放大，提升云端 ASR 识别率；底噪门控避免干扰 VAD
+        rms = float(np.sqrt(np.mean(pcm * pcm)))
+        if rms < 0.0005:
+            pcm = np.zeros_like(pcm)
+        elif rms < 0.08:
+            pcm = np.clip(pcm * min(8.0, 0.08 / rms), -1.0, 1.0)
+        af = av.AudioFrame.from_ndarray(pcm.reshape(1, -1).astype(np.float32),
                                         format='fltp', layout='mono')
         af.sample_rate = SR_UP; af.pts = self.pts; self.pts += self.up_fs
         # libopus 可能把 60ms 帧拆成多个 20ms 包，必须全部返回、逐个发送
@@ -140,8 +152,9 @@ class OpusCodec:
     def decode(self, data):
         out = []
         for frame in self.dec.decode(av.Packet(data)):
-            out.append(frame.to_ndarray().reshape(-1))
-        return np.concatenate(out).astype(np.float32) if out else np.empty(0, dtype=np.float32)
+            for rf in self.rs.resample(frame):
+                out.append(rf.to_ndarray().reshape(-1).astype(np.float32))
+        return np.concatenate(out) if out else np.empty(0, dtype=np.float32)
 
 
 class EventHub:
@@ -380,14 +393,26 @@ class VirtualDevice:
                     elif st == 'sentence_start':
                         self.hub.push('chat', who='赛博太白', text=j.get('text', ''))
                     elif st == 'stop':
-                        self.speaking = False
-                        # 朗读结束，若流式开关仍开着则恢复 auto 聆听，实现连续对话
+                        # 朗读结束，稍等扬声器缓冲排空再恢复上行，避免 TTS 尾音被当回声误识别
                         if self.stream_on:
-                            await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
-                                                           'state': 'start', 'mode': 'auto'}))
-                            self.hub.push('face', face='listen')
-                            self.hub.push('status', text='随时开口，继续说话…')
+                            async def _resume():
+                                await asyncio.sleep(0.35)
+                                if not self.running or not self.stream_on:
+                                    return
+                                self.speaking = False
+                                while not self.audio_q.empty():
+                                    try: self.audio_q.get_nowait()
+                                    except queue.Empty: break
+                                try:
+                                    await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
+                                                                   'state': 'start', 'mode': 'auto'}))
+                                except Exception:
+                                    return
+                                self.hub.push('face', face='listen')
+                                self.hub.push('status', text='随时开口，继续说话…')
+                            asyncio.create_task(_resume())
                         else:
+                            self.speaking = False
                             self.hub.push('face', face='idle')
                 elif t == 'mcp':
                     reply = self.mcp_reply(j.get('payload') or {})
