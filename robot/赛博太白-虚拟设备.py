@@ -99,9 +99,16 @@ TTS_VOICES = [
 ]
 
 
+def gen_identity():
+    """生成一台全新、未绑定 xiaozhi.me 的虚拟设备身份：
+    02 开头本地管理 MAC（随机 5 字节）+ 新 client_id，确保 OTA 返回 6 位配对码。"""
+    mac = '02:' + ':'.join('%02X' % b for b in os.urandom(5))
+    return {'mac': mac, 'client_id': str(uuid.uuid4())}
+
+
 def load_cfg():
-    base = {'mac': '02:00:00:00:00:01', 'client_id': str(uuid.uuid4()),
-            'device_token': DEFAULT_DEVICE_TOKEN, 'persona': dict(DEFAULT_PERSONA)}
+    # 默认全新未绑定身份，不预置已绑定 MAC、也不预置他人 Chat 设备 token
+    base = {**gen_identity(), 'device_token': '', 'persona': dict(DEFAULT_PERSONA)}
     if os.path.exists(CFG_PATH):
         try:
             with open(CFG_PATH, 'r', encoding='utf-8') as f:
@@ -115,6 +122,29 @@ def load_cfg():
     p = base.get('persona') or {}
     base['persona'] = {**DEFAULT_PERSONA, **{k: p[k] for k in ('nick', 'prompt', 'voice') if k in p}}
     return base
+
+
+def save_cfg(cfg):
+    with open(CFG_PATH, 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+def reset_pairing():
+    """重置为全新未绑定设备：换新 MAC/client_id、清空 Chat token，触发重连拿新配对码。"""
+    cfg = load_cfg()
+    cfg.update(gen_identity())
+    cfg['device_token'] = ''
+    save_cfg(cfg)
+    if dev:
+        dev.cfg = cfg
+        dev.activation = ''
+        hub.push('status', text='已生成全新未绑定设备，正在获取配对码…')
+        if dev.ws and dev.loop:
+            try:
+                dev.loop.call_soon_threadsafe(lambda: asyncio.create_task(dev.ws.close()))
+            except Exception:
+                pass
+    return cfg
 
 
 def save_persona(p):
@@ -462,7 +492,9 @@ class VirtualDevice:
                 'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
                 'serverInfo': {'name': 'cyber-taobai-chat', 'version': '1.0'}}}
         if m == 'tools/list':
-            return {'jsonrpc': '2.0', 'id': rid, 'result': {'tools': TOOLS}}
+            # 只有配置了 Chat 设备凭据时才暴露消息桥接工具；纯配对设备不暴露，避免云端误调用
+            tools = TOOLS if (self.cfg.get('device_token') or '').strip() else []
+            return {'jsonrpc': '2.0', 'id': rid, 'result': {'tools': tools}}
         if m == 'tools/call':
             params = payload.get('params', {})
             name = params.get('name'); args = params.get('arguments', {})
@@ -483,8 +515,16 @@ class VirtualDevice:
                 token = (cfg.get('websocket') or {}).get('token')
                 act = cfg.get('activation')
                 if act:
+                    # 未绑定：官方云返回 6 位配对码，等待用户在 xiaozhi.me 添加设备
                     self.activation = act.get('code', '')
-                    self.hub.push('activation', code=self.activation)
+                    self.hub.push('activation', code=self.activation, paired=False)
+                else:
+                    # 已绑定：配对码消失，设备正式连上用户自己的智能体
+                    was_unbound = bool(self.activation)
+                    self.activation = ''
+                    self.hub.push('activation', code='', paired=True)
+                    if was_unbound:
+                        self.hub.push('status', text='配对成功！已连上你的 xiaozhi.me 智能体')
                 headers = {'Authorization': 'Bearer ' + (token or ''), 'Protocol-Version': '1',
                            'Device-Id': self.cfg['mac'], 'Client-Id': self.cfg['client_id']}
                 self.hub.push('status', text='正在连接官方云 ' + ws_url)
@@ -515,9 +555,12 @@ class VirtualDevice:
                         self.hub.push('status', text='流式聆听已恢复 · 直接说话即可')
                     send_task = asyncio.create_task(self._sender())
                     recv_task = asyncio.create_task(self._receiver())
+                    watch_task = asyncio.create_task(self._watch_pairing()) if self.activation else None
                     try:
-                        await asyncio.gather(send_task, recv_task)
+                        tasks = [send_task, recv_task] + ([watch_task] if watch_task else [])
+                        await asyncio.gather(*tasks)
                     finally:
+                        if watch_task: watch_task.cancel()
                         self.running = False
                         self.connected = False
                         self.stream_on = False
@@ -629,6 +672,28 @@ class VirtualDevice:
                         self.play_q.put_nowait(pcm)
                 except Exception:
                     pass
+
+    async def _watch_pairing(self):
+        """未绑定期间每 4s 重新 OTA：一旦用户在 xiaozhi.me 输入配对码完成绑定，
+        activation 消失，主动关闭当前 ws 触发保活循环用正式 token 重连。"""
+        try:
+            while self.running and self.activation:
+                await asyncio.sleep(4)
+                if not self.running or not self.activation:
+                    break
+                try:
+                    cfg = await asyncio.to_thread(ota, self.cfg)
+                    if not cfg.get('activation'):
+                        self.activation = ''
+                        self.hub.push('activation', code='', paired=True)
+                        self.hub.push('status', text='检测到配对成功，正在重连你的智能体…')
+                        if self.ws:
+                            await self.ws.close()
+                        break
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            raise
 
     def _tts_to_pcm(self, text, voice=None):
         """edge_tts 内存流合成中文语音并解码为 16kHz float32 PCM，全程不落盘。
@@ -836,6 +901,21 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 .right{flex:1;min-width:0;display:flex;flex-direction:column}
 .rhead{display:flex;align-items:center;justify-content:space-between;padding:13px 18px;border-bottom:1px solid var(--line);background:#FCFBF8}
 .rhead b{font-size:13px}.rhead button{border:1px solid var(--line);background:#fff;border-radius:9px;padding:6px 11px;font-size:11px;cursor:pointer}
+.paircard{display:none;margin:14px 18px 0;padding:16px 18px;border:1px solid #FCD34D;background:linear-gradient(135deg,#FFFBEB,#FFF7ED);border-radius:14px}
+.paircard.show{display:block}
+.paircard .pt{font-size:13px;font-weight:700;color:#92400E;margin-bottom:4px}
+.paircard .pd{font-size:11px;color:#A16207;line-height:1.6;margin-bottom:10px}
+.paircard .code{display:inline-block;font:700 34px/1.1 Consolas,monospace;letter-spacing:.16em;color:#B45309;background:#fff;border:1px dashed #F59E0B;border-radius:10px;padding:10px 18px;margin:2px 0 10px}
+.paircard .steps{font-size:11px;color:#78350F;line-height:1.85;margin:4px 0 10px}
+.paircard .steps a{color:var(--brand);font-weight:600;text-decoration:none}
+.paircard .pbtns{display:flex;flex-wrap:wrap;gap:7px}
+.paircard .pbtn{border:1px solid #F59E0B;background:#fff;color:#92400E;border-radius:8px;padding:6px 11px;font-size:11px;font-weight:600;cursor:pointer}
+.paircard .pbtn:hover{background:#FEF3C7}
+.paircard .pbtn.solid{background:#D97706;border-color:#D97706;color:#fff}
+.paircard .pbtn.solid:hover{background:#B45309}
+.paircard .pbtn:disabled{opacity:.5;cursor:not-allowed}
+.paired-badge{display:none;font-size:10px;font-weight:600;padding:3px 9px;border-radius:999px;background:#DCFCE7;color:#15803D}
+.paired-badge.show{display:inline-block}
 .chat{flex:1;overflow-y:auto;padding:18px;background:#FDFCF9;display:flex;flex-direction:column;gap:11px}
 .composer{display:flex;gap:8px;padding:10px 14px;border-top:1px solid var(--line);background:#FCFBF8}
 .composer input{flex:1;min-width:0;border:1px solid var(--line);border-radius:9px;padding:9px 12px;font-size:12px;outline:none;background:#fff;color:var(--ink)}
@@ -914,7 +994,23 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
    <div class="hw">主控：ESP32-S3（模拟）<br>麦克风：本机声卡（可选设备）<br>喇叭：MAX98357A（本机声卡）<br>语音算力：官方云（免费）</div>
   </div>
   <div class="right">
-   <div class="rhead"><b>实时转写与聊天</b><div style="display:flex;align-items:center;gap:8px"><span class="vadbar" id="vadBar">● 聆听中</span><button class="selftest" id="selftestBtn">语音自测</button><button id="reconnect">重连</button></div></div>
+   <div class="rhead"><b>实时转写与聊天</b><div style="display:flex;align-items:center;gap:8px"><span class="paired-badge" id="pairedBadge">✓ 已绑定</span><span class="vadbar" id="vadBar">● 聆听中</span><button class="selftest" id="selftestBtn">语音自测</button><button id="reconnect">重连</button></div></div>
+   <div class="paircard" id="pairCard">
+    <div class="pt">🔗 设备待配对 · 请在 xiaozhi.me 输入下方配对码</div>
+    <div class="pd">这是一台全新的虚拟小智设备，还没有绑定账号。用自己的账号完成配对后，即可使用你自己的智能体、人设与记忆。</div>
+    <div class="code" id="pairCode">------</div>
+    <div class="steps">
+     1. 打开 <a href="https://xiaozhi.me/console/agents" target="_blank" rel="noopener">xiaozhi.me 控制台</a> 注册 / 登录<br>
+     2. 进入「智能体」→ 点「+ 添加设备」<br>
+     3. 输入上方 6 位配对码，确定即可自动连上
+    </div>
+    <div class="pbtns">
+     <button class="pbtn solid" id="pairOpen">打开 xiaozhi.me 控制台</button>
+     <button class="pbtn" id="pairCopy">复制配对码</button>
+     <button class="pbtn" id="pairCheck">我已输入，检查绑定</button>
+     <button class="pbtn" id="pairReset">换一台新设备</button>
+    </div>
+   </div>
    <div class="chat" id="chat"></div>
    <div class="composer"><input id="txtIn" placeholder="打字和赛博太白聊天（回车发送，支持任意长度问题）" maxlength="400" disabled><button id="txtSend" disabled>发送</button></div>
   </div>
@@ -1031,7 +1127,7 @@ async function poll(){
      if(inCall)$('cvState').textContent='通话中 · 随时开口';
     }else{$('mikeText').textContent='等待连接';$('mike').classList.remove('rec');$('vadBar').classList.remove('on');if(inCall)$('cvState').textContent='信号重连中…'}
    }
-   else if(e.kind==='activation'){$('act').style.display='block';$('act').textContent='绑定码：'+e.code+'（xiaozhi.me 控制台添加设备）'}
+   else if(e.kind==='activation'){showPair(e.code,!!e.paired);if(e.paired)sys('设备已绑定成功 · 现在连上的是你自己的 xiaozhi.me 智能体')}
    else if(e.kind==='persona'){persona={nick:e.nick,prompt:e.prompt,voice:e.voice};applyNick(e.nick);renderPersona();$('pApply').disabled=false}
   }
  }catch(e){}
@@ -1052,6 +1148,15 @@ async function sendText(){
 }
 $('txtSend').onclick=sendText;
 $('txtIn').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();sendText()}};
+function showPair(code,paired){
+ const card=$('pairCard'),badge=$('pairedBadge');
+ if(paired||!code){card.classList.remove('show');if(paired)badge.classList.add('show');return}
+ badge.classList.remove('show');$('pairCode').textContent=code;card.classList.add('show');
+}
+$('pairOpen').onclick=()=>window.open('https://xiaozhi.me/console/agents','_blank');
+$('pairCopy').onclick=async()=>{try{await navigator.clipboard.writeText($('pairCode').textContent);sys('配对码已复制，去 xiaozhi.me 控制台「添加设备」粘贴')}catch(e){sys('请手动选中配对码复制')}};
+$('pairCheck').onclick=async()=>{await post('/pair/check',1);sys('正在检查绑定状态…')};
+$('pairReset').onclick=async()=>{await post('/pair/reset',1);sys('已换一台全新设备，正在获取新配对码…')};
 let persona={},presets={},voices=[];
 function applyNick(nick){$('brandNick').textContent=nick||'赛博太白';document.querySelector('.cv-who').textContent=nick||'赛博太白';document.querySelector('.cv-top b').textContent=(nick||'赛博太白')+' · 语音通话'}
 function renderPersona(){
@@ -1120,6 +1225,8 @@ async function loadMics(){
  }catch(e){}
 }
 loadMics();
+sys('首次使用请先配对：在上方「配对码」卡片获取 6 位码，去 xiaozhi.me 控制台 → 智能体 → 添加设备输入即可自动连上');
+sys('本设备不预置任何账号 token，绑定后连上的是你自己的 xiaozhi.me 智能体（人设/记忆都在你的账号里）');
 sys('实时转写：开启语音后直接说话，说完停顿 0.5s 立即上屏转写文字');
 sys('若麦克风电平一直为「静音」，请切换下方输入设备或在 Windows 设置开启麦克风权限');
 sys('也可点右上角「语音自测」：用内置测试语音验证真实转写链路是否正常');
@@ -1203,6 +1310,19 @@ class Handler(BaseHTTPRequestHandler):
             on = p.endswith('/on') or 'on' in self.path
             if dev: dev.set_mute(on)
             self._json({'ok': True, 'muted': on})
+        elif p == '/pair/reset':
+            cfg = reset_pairing()
+            self._json({'ok': True, 'mac': cfg['mac']})
+        elif p == '/pair/check':
+            # 主动重新 OTA：用户在 xiaozhi.me 输入配对码后可立即触发绑定检测
+            if dev and dev.ws and dev.loop:
+                try:
+                    dev.loop.call_soon_threadsafe(lambda: asyncio.create_task(dev.ws.close()))
+                except Exception:
+                    pass
+            else:
+                start_device()
+            self._json({'ok': True})
         elif p == '/reconnect':
             # 主动断开当前 ws，触发保活循环立即重连
             if dev and dev.ws and dev.loop:
