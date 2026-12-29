@@ -69,7 +69,9 @@ python 启动公网隧道.py
 ```
 
 脚本通过 Serveo SSH 隧道把 `127.0.0.1:8767` 映射到公网 HTTPS 地址，并**自动写入 `_public_url.txt`**，窗口「API 配置」即时显示。
-免费隧道地址每次重连会变化、关闭即失效；公网访问管理接口与 `/v1/*` 均**强制 Bearer 鉴权**（`Authorization: Bearer <api_key>`），防止设备被他人重置或读取 Key。
+Serveo 匿名隧道约 **10 分钟到期**，脚本会**自动重连并把新地址写回 `_public_url.txt`**（窗口刷新即可见）；因此免费模式下公网地址会轮换，不适合把 `base_url` 写死在外部客户端里。
+如需长期固定地址：给 [Serveo 免费账号](https://console.serveo.net/ssh/keys) 绑定 SSH Key 保留指定域名，或改用 Cloudflare 命名隧道。
+公网访问管理接口与 `/v1/*` 均**强制 Bearer 鉴权**（`Authorization: Bearer <api_key>`），防止设备被他人重置或读取 Key。
 
 调用示例（把 `<HOST>` 换成公网地址、`<KEY>` 换成 API Key）：
 

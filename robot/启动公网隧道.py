@@ -12,18 +12,23 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 PORT = 8767
 HERE = os.path.dirname(os.path.abspath(__file__))
-PARENT = os.path.dirname(HERE)
+GRANDPARENT = os.path.dirname(os.path.dirname(HERE))
 URL_FILES = [os.path.join(HERE, '_public_url.txt')]
-if os.path.exists(os.path.join(PARENT, '赛博太白-虚拟设备.py')):
-    URL_FILES.append(os.path.join(PARENT, '_public_url.txt'))
+# 主脚本可能在 robot/ 同级或上一级的workspace根目录，全部同步写入
+for d in (HERE, os.path.dirname(HERE), GRANDPARENT):
+    if os.path.exists(os.path.join(d, '赛博太白-虚拟设备.py')):
+        p = os.path.join(d, '_public_url.txt')
+        if p not in URL_FILES:
+            URL_FILES.append(p)
 PAT = re.compile(r'https://[a-z0-9-]+\.serveousercontent\.com', re.I)
 
 
-def main():
-    print('正在建立公网隧道 (Serveo) ...', flush=True)
+def run_once():
+    """建立一次 Serveo 隧道；到期或断开时返回，由外层循环自动重连。"""
     cmd = [
         'ssh', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
         '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
@@ -49,16 +54,15 @@ def main():
             print('[OpenAI 兼容端点] ' + url + '/v1/chat/completions')
             print('[模型列表]        ' + url + '/v1/models')
             print('')
-
-        # 隧道断开时自动重连
-        if 'Connection closed' in line or 'Connection reset' in line:
-            print('隧道断开，3 秒后自动重连…', flush=True)
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-            return 2
     return proc.wait()
+
+
+def main():
+    print('正在建立公网隧道 (Serveo，到期自动重连) ...', flush=True)
+    while True:
+        rc = run_once()
+        print('[隧道断开 rc=%s] 3 秒后自动重连…' % rc, flush=True)
+        time.sleep(3)
 
 
 if __name__ == '__main__':
