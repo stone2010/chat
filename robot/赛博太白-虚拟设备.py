@@ -214,16 +214,26 @@ class EventHub:
         self.events = []
         self.lock = threading.Lock()
         self.seq = 0
+        self.state = {}          # 最新关键状态，供新打开页面立即同步（不被 level 洪流淹没）
 
     def push(self, kind, **data):
         with self.lock:
             self.seq += 1
-            self.events.append({'seq': self.seq, 'kind': kind, **data})
+            ev = {'seq': self.seq, 'kind': kind, **data}
+            self.events.append(ev)
+            if kind in ('conn', 'status', 'call', 'mute', 'activation'):
+                self.state[kind] = ev
             if len(self.events) > 300:
                 self.events = self.events[-150:]
 
     def since(self, n):
         with self.lock:
+            # 新页面（n=0）时把最新关键状态补在前面，保证连接灯/按钮立即正确
+            if n == 0:
+                extra = [e for e in self.state.values() if e['seq'] > 0]
+                have = {e['seq'] for e in self.events}
+                extra = [e for e in extra if e['seq'] not in have]
+                return sorted(self.events + extra, key=lambda e: e['seq'])
             return [e for e in self.events if e['seq'] > n]
 
 
