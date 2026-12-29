@@ -38,12 +38,18 @@
    实测延时（2.88s 语音）：说完约 1.1s 出 STT，TTS 首帧几乎同步，工具调用约 +7s 完成。
    再点「关闭语音」停止流式聆听。
 
+   **文字聊天（无需麦克风）**：右侧聊天区底部可直接打字回车发送，走官方云同一条 AI 链路
+   （`listen state=detect` 携带 `text`，官方云文字输入通道），零本地识别、零识别误差，
+   同样会触发设备端 MCP 工具并朗读回复。例如输入「帮我查一下有没有未读消息」、
+   「帮我发一条消息说我到家了」。接口为 `POST /text?text=<内容>`。
+
 ## 协议依据
 
 遵循 `78/xiaozhi-esp32` 的 `docs/websocket.md` 与 `docs/ota.md`：
 - OTA：`POST https://api.tenclass.net/xiaozhi/ota/`，带 `Device-Id` / `Client-Id` / `Activation-Version: 1` 等身份头，返回 `websocket.url` 与 `websocket.token`。
 - WebSocket：`wss://api.tenclass.net/xiaozhi/v1/`，握手带 `Authorization: Bearer <token>`、`Protocol-Version: 1`、`Device-Id`、`Client-Id`；二进制帧为裸 OPUS（上行 16kHz/60ms，下行 24kHz）。
-- 控制消息：`hello` / `listen` / `stt` / `llm` / `tts` / `mcp`（`payload` 为 JSON-RPC 2.0）。
+- 控制消息：`hello` / `listen` / `stt` / `llm` / `tts` / `mcp`（`payload` 为 JSON-RPC 2.0）。文字聊天用 `listen` 的 `state=detect` + `text` 字段（官方云文字输入通道）。
+- 上行 OPUS 帧固定 16kHz/20ms（320 样本，1 帧 1 包匀速发送）；下行通常为 24kHz/20ms。
 - 设备端 MCP 工具：`chat_send_message`、`chat_get_unread`、`chat_latest_messages`，通过已上线的 `chat_device_bridge` SQL RPC 以绑定用户身份收发，限量短文本（会话 ≤12、消息 ≤8、预览 ≤60 字、发送 ≤200 字）。
 
 ## 已知注意

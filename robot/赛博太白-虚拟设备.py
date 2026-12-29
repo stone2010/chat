@@ -30,7 +30,7 @@ OTA_URL = os.environ.get('XIAOZHI_OTA', 'https://api.tenclass.net/xiaozhi/ota/')
 WS_URL_FALLBACK = 'wss://api.tenclass.net/xiaozhi/v1/'
 SUPABASE = 'https://bbfxexlojtsnbzlidnvg.supabase.co'
 ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJiZnhleGxvanRzbmJ6bGlkbnZnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc3MTgwNDUsImV4cCI6MjExMzI5NDA0NX0.pyRdi-_QRtIjeRoiwOmVpMo968Ofe2EvKmzo2x9HdEU'
-DEFAULT_DEVICE_TOKEN = ''  # 在 赛博太白-设备配置.json 里填写你的设备 Token
+DEFAULT_DEVICE_TOKEN = ''
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '赛博太白-设备配置.json')
 PORT = 8767
 
@@ -84,9 +84,6 @@ def load_cfg():
     else:
         with open(CFG_PATH, 'w', encoding='utf-8') as f:
             json.dump(base, f, ensure_ascii=False, indent=2)
-    if not base.get('device_token'):
-        print('[赛博太白] 未配置 device_token：请在 App「账号与设置 → 桌面机器人接入」生成设备凭据，'
-              '把 Token 填入同目录的 赛博太白-设备配置.json 后重启。', flush=True)
     return base
 
 
@@ -262,6 +259,7 @@ class VirtualDevice:
         self.vad_sent = False        # 本轮是否已有音频上行（避免静音时误触发 stop）
         self.selftest_busy = False   # 一键语音自测进行中
         self.pending_finalize = False  # 已发 listen stop、等待云端 stt（防重复触发）
+        self.text_input_expect = None  # 文本输入触发的 stt 回显，避免聊天区重复上屏
         self.in_sr = SR_UP           # 实际输入采样率
         self.in_rs = None            # 输入采样率 != 16kHz 时的重采样器
         self.audio_q = queue.Queue()
@@ -478,6 +476,7 @@ class VirtualDevice:
                         self.stream_on = False
                         self.speaking = False
                         self.pending_finalize = False
+                        self.text_input_expect = None
                         self.vad_speaking = False
                         self.vad_sent = False
                         self.ws = None
@@ -520,16 +519,22 @@ class VirtualDevice:
                 if t == 'stt':
                     self.pending_finalize = False
                     txt = j.get('text', '')
-                    self.hub.push('face', face='think')
-                    self.hub.push('chat', who='我(语音)', text=txt)
-                    self.hub.push('transcript', text=txt)
-                    self.hub.push('status', text='官方云识别：' + txt)
+                    if self.text_input_expect is not None:
+                        # 文本输入触发的 stt 回显，聊天区已上屏「我(文本)」，避免重复气泡
+                        self.text_input_expect = None
+                        self.hub.push('status', text='官方云已收到文字：' + txt)
+                    else:
+                        self.hub.push('face', face='think')
+                        self.hub.push('chat', who='我(语音)', text=txt)
+                        self.hub.push('transcript', text=txt)
+                        self.hub.push('status', text='官方云识别：' + txt)
                 elif t == 'llm':
                     self.hub.push('face', face='happy')
                 elif t == 'tts':
                     st = j.get('state')
                     if st == 'start':
                         self.pending_finalize = False
+                        self.text_input_expect = None
                         self.speaking = True
                         # 清空上行积压，避免朗读期间的回声被发送
                         while not self.audio_q.empty():
@@ -537,7 +542,10 @@ class VirtualDevice:
                             except queue.Empty: break
                         self.hub.push('face', face='talk')
                     elif st == 'sentence_start':
-                        self.hub.push('chat', who='赛博太白', text=j.get('text', ''))
+                        st_txt = str(j.get('text', ''))
+                        # 过滤云端调用工具前的占位字幕（如 "% chat_get_unread..."）
+                        if not st_txt.startswith('%'):
+                            self.hub.push('chat', who='赛博太白', text=st_txt)
                     elif st == 'stop':
                         # 朗读结束，稍等扬声器缓冲排空再恢复上行，避免 TTS 尾音被当回声误识别
                         if self.stream_on:
@@ -574,6 +582,42 @@ class VirtualDevice:
                         self.play_q.put_nowait(pcm)
                 except Exception:
                     pass
+
+    def send_text(self, text):
+        """纯文本与官方云 AI 对话：用 listen state=detect + text 走官方云文字输入通道。
+        与语音完全同链路（stt/llm/mcp/tts），零本地模型、零识别误差，可直接触发 MCP 发消息等工具。"""
+        text = str(text or '').strip()[:200]
+        if not text:
+            self.hub.push('status', text='请输入要发送的文字')
+            return False
+        if not self.connected or not self.ws or not self.sid or not self.loop:
+            self.hub.push('status', text='文本发送失败：尚未连上官方云')
+            return False
+        self.text_input_expect = text
+        self.pending_finalize = False
+        self.hub.push('chat', who='我(文本)', text=text)
+        self.hub.push('status', text='已发送文字，等待官方云回复…')
+        self.hub.push('face', face='think')
+        async def _send():
+            try:
+                if self.speaking:
+                    # 打断当前朗读，避免文本输入被云端忽略
+                    await self.ws.send(json.dumps({'type': 'abort', 'session_id': self.sid}))
+                    self.speaking = False
+                    while not self.play_q.empty():
+                        try: self.play_q.get_nowait()
+                        except queue.Empty: break
+                await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
+                                               'state': 'detect', 'text': text}))
+            except Exception as e:
+                self.text_input_expect = None
+                self.hub.push('status', text='文本发送失败：' + str(e)[:120])
+        try:
+            asyncio.run_coroutine_threadsafe(_send(), self.loop).result(timeout=4)
+        except Exception as e:
+            self.text_input_expect = None
+            self.hub.push('status', text='文本发送失败：' + str(e)[:120])
+        return True
 
     def set_call(self, on):
         """进入/退出通话模式：自动开启流式语音并推电平，退出时关闭流式。"""
@@ -710,6 +754,12 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 .rhead{display:flex;align-items:center;justify-content:space-between;padding:13px 18px;border-bottom:1px solid var(--line);background:#FCFBF8}
 .rhead b{font-size:13px}.rhead button{border:1px solid var(--line);background:#fff;border-radius:9px;padding:6px 11px;font-size:11px;cursor:pointer}
 .chat{flex:1;overflow-y:auto;padding:18px;background:#FDFCF9;display:flex;flex-direction:column;gap:11px}
+.composer{display:flex;gap:8px;padding:10px 14px;border-top:1px solid var(--line);background:#FCFBF8}
+.composer input{flex:1;min-width:0;border:1px solid var(--line);border-radius:9px;padding:9px 12px;font-size:12px;outline:none;background:#fff;color:var(--ink)}
+.composer input:focus{border-color:var(--brand);box-shadow:0 0 0 3px rgba(37,99,235,.10)}
+.composer input:disabled{background:#F4F4F5;cursor:not-allowed}
+.composer button{border:none;background:var(--brand);color:#fff;border-radius:9px;padding:0 16px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+.composer button:hover{background:#1D4ED8}.composer button:disabled{background:#D4D4D8;cursor:not-allowed}
 .msg{max-width:82%;font-size:13px;line-height:1.6}.msg.me{align-self:flex-end;text-align:right}.msg.bot{align-self:flex-start}
 .bubble{display:inline-block;padding:8px 13px;border-radius:14px;word-break:break-word}
 .msg.me .bubble{background:var(--brand);color:#fff;border-bottom-right-radius:4px}
@@ -761,6 +811,7 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
   <div class="right">
    <div class="rhead"><b>实时转写与聊天</b><div style="display:flex;align-items:center;gap:8px"><span class="vadbar" id="vadBar">● 聆听中</span><button class="selftest" id="selftestBtn">语音自测</button><button id="reconnect">重连</button></div></div>
    <div class="chat" id="chat"></div>
+   <div class="composer"><input id="txtIn" placeholder="打字和赛博太白聊天（回车发送，如「帮我发一条消息说我到家了」）" maxlength="200" disabled><button id="txtSend" disabled>发送</button></div>
   </div>
  </div>
  <div class="callview" id="callView">
@@ -847,6 +898,7 @@ async function poll(){
    else if(e.kind==='conn'){
     const c=$('conn');c.textContent=e.ok?'● 官方云已连接':'○ 重连中…';c.className='pill'+(e.ok?' on':'');
     $('mike').disabled=!e.ok;$('callBtn').disabled=!e.ok;
+    $('txtIn').disabled=!e.ok;$('txtSend').disabled=!e.ok;
     if(e.ok){
      rec=!!e.stream;$('mike').classList.toggle('rec',rec);
      $('mikeText').textContent=rec?'关闭语音':'开启语音';
@@ -864,6 +916,15 @@ $('hangBtn').onclick=endCall;
 $('backBtn').onclick=endCall;
 $('muteBtn').onclick=()=>post('/call/mute/'+(muted?'off':'on'),1);
  $('reconnect').onclick=()=>post('/reconnect',1);
+async function sendText(){
+ const el=$('txtIn'), t=el.value.trim();
+ if(!t||$('txtSend').disabled)return;
+ el.value='';$('txtSend').disabled=true;
+ await post('/text?text='+encodeURIComponent(t),1);
+ setTimeout(()=>{$('txtSend').disabled=false;if(!$('txtIn').disabled)$('txtIn').focus()},600);
+}
+$('txtSend').onclick=sendText;
+$('txtIn').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();sendText()}};
 $('selftestBtn').onclick=async()=>{
  $('selftestBtn').disabled=true;$('selftestBtn').textContent='自测中…';
  const r=await post('/selftest',1);
@@ -891,6 +952,7 @@ loadMics();
 sys('实时转写：开启语音后直接说话，说完停顿 0.5s 立即上屏转写文字');
 sys('若麦克风电平一直为「静音」，请切换下方输入设备或在 Windows 设置开启麦克风权限');
 sys('也可点右上角「语音自测」：用内置测试语音验证真实转写链路是否正常');
+sys('文字聊天：直接在下方输入框打字回车，走官方云同一条 AI 链路（也能让赛博太白帮你发消息/查未读）');
 poll();
 </script></body></html>'''
 
@@ -976,6 +1038,20 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 start_device()
             self._json({'ok': True})
+        elif p == '/text':
+            import urllib.parse
+            txt = ''
+            if 'text=' in self.path:
+                txt = urllib.parse.unquote(self.path.split('text=')[1].split('&')[0])
+            else:
+                try:
+                    n = int(self.headers.get('Content-Length', '0'))
+                    if n:
+                        txt = str(json.loads(self.rfile.read(n).decode('utf-8')).get('text', ''))
+                except Exception:
+                    pass
+            ok = dev.send_text(txt) if dev else False
+            self._json({'ok': ok})
         elif p == '/selftest':
             if dev:
                 text = '帮我发一条消息说我到家了'
