@@ -657,17 +657,21 @@ class VirtualDevice:
                     self.ws.send(json.dumps(msg)), self.loop).result(timeout=3)
         def run():
             try:
-                import edge_tts
+                import io, edge_tts
                 # 先确保云端处于聆听态（自测不依赖用户先点「开启语音」）
                 send({'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'auto'})
-                tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_selftest.mp3')
-                asyncio.run(edge_tts.Communicate(text, 'zh-CN-XiaoxiaoNeural').save(tmp))
-                c = av.container.open(tmp); st = c.streams.audio[0]
+                # 合成语音走内存流，完全不落盘，避免临时文件删除被系统安全钩子拦截
+                buf = io.BytesIO()
+                async def _tts():
+                    async for ch in edge_tts.Communicate(text, 'zh-CN-XiaoxiaoNeural').stream():
+                        if ch.get('type') == 'audio':
+                            buf.write(ch['data'])
+                asyncio.run(_tts())
+                buf.seek(0)
+                c = av.container.open(buf); st = c.streams.audio[0]
                 rs = av.AudioResampler(format='fltp', layout='mono', rate=SR_UP)
                 pcm = np.concatenate([rf.to_ndarray().reshape(-1)
                                       for f in c.decode(st) for rf in rs.resample(f)]).astype(np.float32)
-                try: os.remove(tmp)
-                except Exception: pass
                 self.hub.push('status', text='语音自测：正在推送 %0.1fs 测试语音到官方云…' % (len(pcm) / SR_UP))
                 # 直接把 PCM 注入真实上行队列，走 _sender → OpusCodec.encode → 官方云
                 for i in range(0, len(pcm), FRAME_SAMPLES):
