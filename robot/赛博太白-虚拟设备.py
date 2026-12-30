@@ -30,7 +30,7 @@ OTA_URL = os.environ.get('XIAOZHI_OTA', 'https://api.tenclass.net/xiaozhi/ota/')
 WS_URL_FALLBACK = 'wss://api.tenclass.net/xiaozhi/v1/'
 SUPABASE = 'https://bbfxexlojtsnbzlidnvg.supabase.co'
 ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJiZnhleGxvanRzbmJ6bGlkbnZnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc3MTgwNDUsImV4cCI6MjExMzI5NDA0NX0.pyRdi-_QRtIjeRoiwOmVpMo968Ofe2EvKmzo2x9HdEU'
-DEFAULT_DEVICE_TOKEN = ''
+DEFAULT_DEVICE_TOKEN = ''  # 真实凭据只存本地 gitignored 配置，不写进脚本/仓库
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '赛博太白-设备配置.json')
 PORT = 8767
 
@@ -137,21 +137,38 @@ def save_cfg(cfg):
 
 
 def reset_pairing():
-    """重置为全新未绑定设备：换新 MAC/client_id、清空 Chat token，触发重连拿新配对码。"""
+    """重置为全新未绑定 xiaozhi.me 设备：换新 MAC/client_id 拿新配对码。
+    注意：Chat 消息桥接凭据 device_token 与 xiaozhi.me 身份正交，保留不清空，
+    否则「给朋友发消息」能力会随换设备一起丢失。"""
     cfg = load_cfg()
     cfg.update(gen_identity())
-    cfg['device_token'] = ''
     save_cfg(cfg)
     if dev:
         dev.cfg = cfg
         dev.activation = ''
-        hub.push('status', text='已生成全新未绑定设备，正在获取配对码…')
+        hub.push('status', text='已生成全新未绑定设备，正在获取配对码…（消息桥接凭据已保留）')
         if dev.ws and dev.loop:
             try:
                 dev.loop.call_soon_threadsafe(lambda: asyncio.create_task(dev.ws.close()))
             except Exception:
                 pass
     return cfg
+
+
+def bridge_status(token=None):
+    """查询 Chat 消息桥接是否就绪及可见会话（只读，不写消息）。"""
+    tok = (token if token is not None else load_cfg().get('device_token') or '').strip()
+    if not tok:
+        return {'token_set': False, 'ok': False, 'conversations': [], 'error': '未配置 Chat 设备凭据'}
+    try:
+        st = bridge_call(tok, 'status')
+        if not st.get('ok'):
+            return {'token_set': True, 'ok': False, 'conversations': [], 'error': st.get('error', '凭据无效')}
+        cv = bridge_call(tok, 'conversations')
+        return {'token_set': True, 'ok': True, 'label': st.get('label', ''),
+                'unread': st.get('unread', 0), 'conversations': cv.get('conversations', []) if cv.get('ok') else []}
+    except Exception as e:
+        return {'token_set': True, 'ok': False, 'conversations': [], 'error': str(e)[:120]}
 
 
 def save_persona(p):
@@ -1089,6 +1106,8 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <div class="app">
  <div class="top"><div class="brand"><span class="dot"></span><span id="brandNick">赛博太白</span> <small>虚拟小智设备 · 官方 xiaozhi.me 云 · 零本地识别模型</small></div>
   <div class="top-right">
+   <span class="pill" id="bridgePill" title="Chat 发消息桥接状态">💬 发消息：检测中</span>
+   <button class="persona-btn" id="bridgeBtn">💬 给朋友发消息</button>
    <button class="persona-btn" id="apiBtn">⌘ API 路由</button>
    <button class="persona-btn" id="personaBtn">⚙ 人物设定</button>
    <button class="callbtn" id="callBtn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg><span id="callBtnText">通话模式</span></button>
@@ -1187,6 +1206,24 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
    <div class="pnote" id="aNote">鉴权：请求头加 <b>Authorization: Bearer &lt;API Key&gt;</b>。填了上游则用上游模型（快、支持流式并自动注入人物设定）；留空则由本机虚拟设备经官方 xiaozhi.me 云回答（较慢、需先配对）。公网隧道为临时地址，重启服务后会变化。</div>
   </div>
  </div>
+ <div class="overlay" id="bridgeOverlay">
+  <div class="panel">
+   <h3>💬 给朋友发消息（Chat 消息桥接）</h3>
+   <div class="sub">把这台设备绑定到你的 Chat 账号，即可<b>直接给会话里的朋友发消息</b>（无需麦克风，稳定可靠）；或对着设备说「给朋友发条消息说…」，由官方云调用发消息工具完成。凭据与 xiaozhi.me 配对互相独立，换设备不会丢失。</div>
+   <label>Chat 设备凭据（device_token）</label>
+   <div style="display:flex;gap:6px"><input id="bTok" type="password" placeholder="从 Chat 网页版 / App → 账号与设置 → 桌面机器人接入 → 生成新设备凭据"><button class="pbtn ghost" id="bSave" style="white-space:nowrap">保存并检测</button></div>
+   <div class="pnote" id="bStatus" style="margin-top:8px">检测中…</div>
+   <label>选择会话</label>
+   <select id="bConv"></select>
+   <label>消息内容（≤200 字）</label>
+   <textarea id="bText" maxlength="200" placeholder="例如：我到家啦，晚点聊～"></textarea>
+   <div class="pbtns">
+    <button class="pbtn primary" id="bSend">立即发送</button>
+    <button class="pbtn ghost" id="bClose">关闭</button>
+   </div>
+   <div class="pnote">提示：会话列表来自你账号下已加入的会话（含「私聊」「公共大厅」等）。也可以直接对着设备/通话说「帮我给朋友发消息说 XXX」，同样通过这条桥接发送。</div>
+  </div>
+ </div>
 </div>
 <script>
 const FACES={
@@ -1270,6 +1307,7 @@ async function poll(){
    }
    else if(e.kind==='activation'){showPair(e.code,!!e.paired);if(e.paired)sys('设备已绑定成功 · 现在连上的是你自己的 xiaozhi.me 智能体')}
    else if(e.kind==='persona'){persona={nick:e.nick,prompt:e.prompt,voice:e.voice};applyNick(e.nick);renderPersona();$('pApply').disabled=false}
+   else if(e.kind==='bridge'){bridge=e;renderBridge()}
   }
  }catch(e){}
  setTimeout(poll,200);
@@ -1368,6 +1406,42 @@ $('aCopyCurl').onclick=async()=>{
  const cur='curl '+url+' \\\n  -H "Authorization: Bearer '+key+'" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"gpt-4o-mini","messages":[{"role":"user","content":"你好"}]}\'';
  try{await navigator.clipboard.writeText(cur);sys('curl 调用示例已复制')}catch(e){}
 };
+let bridge={token_set:false,ok:false,conversations:[]};
+function renderBridge(){
+ const pill=$('bridgePill');
+ if(bridge.ok){pill.textContent='💬 发消息：已就绪 ('+(bridge.conversations||[]).length+' 会话)';pill.className='pill on'}
+ else{pill.textContent='💬 发消息：未配置';pill.className='pill'}
+ const sel=$('bConv'),prev=sel.value;sel.innerHTML='';
+ const list=bridge.conversations||[];
+ if(!list.length){const o=document.createElement('option');o.value='';o.textContent='公共大厅';sel.appendChild(o)}
+ for(const c of list){const o=document.createElement('option');o.value=c.id||c.name;o.textContent=(c.name||'会话')+' ['+(c.type||'')+']'+(c.preview?' · '+c.preview.slice(0,18):'');sel.appendChild(o)}
+ if(prev&&[...sel.options].some(o=>o.value===prev))sel.value=prev;
+ $('bStatus').innerHTML=bridge.ok
+  ? '✓ 已连接 Chat 账号 <b>'+escapeHtml(bridge.label||'')+'</b> · 未读 '+(bridge.unread||0)+' 条 · 可直接给下列会话发消息，也可对设备说「给朋友发消息说…」'
+  : '✗ '+(bridge.error||'未配置 Chat 设备凭据')+'。请在 Chat 网页版 / App → 账号与设置 → 桌面机器人接入 → 生成新设备凭据，粘贴到上方。';
+}
+function escapeHtml(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+async function loadBridge(){
+ try{bridge=await fetch('/bridge').then(x=>x.json());renderBridge()}catch(e){}
+}
+$('bridgeBtn').onclick=()=>{$('bridgeOverlay').classList.add('show');loadBridge()};
+$('bClose').onclick=()=>$('bridgeOverlay').classList.remove('show');
+$('bridgeOverlay').onclick=e=>{if(e.target===$('bridgeOverlay'))$('bridgeOverlay').classList.remove('show')};
+$('bSave').onclick=async()=>{
+ const tok=$('bTok').value.trim();
+ const r=await post('/bridge/config',{device_token:tok});
+ bridge=r;renderBridge();
+ if(r.ok)sys('Chat 消息桥接已就绪 · 现在可以对设备说「给朋友发消息」或直接选会话发送');
+};
+$('bSend').onclick=async()=>{
+ const text=$('bText').value.trim(),conv=$('bConv').value;
+ if(!text){sys('请先输入消息内容');return}
+ const r=await post('/bridge/send',{conversation:conv,text:text});
+ if(r.ok){$('bText').value='';sys('已发消息到「'+(r.conversation||conv||'默认')+'」：'+r.text)}
+ else sys('发送失败：'+(r.error||'未知错误'));
+ await loadBridge();
+};
+loadBridge();
 $('selftestBtn').onclick=async()=>{
  $('selftestBtn').disabled=true;$('selftestBtn').textContent='自测中…';
  const r=await post('/selftest',1);
@@ -1640,6 +1714,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'api_key': cfg.get('api_key') or '', 'openai_base_url': cfg.get('openai_base_url') or '',
                         'openai_api_key': cfg.get('openai_api_key') or '', 'openai_model': cfg.get('openai_model') or 'gpt-4o-mini',
                         'public_url': pub})
+        elif self.path.startswith('/bridge'):
+            self._json(bridge_status())
         else:
             b = HTML.encode('utf-8')
             self.send_response(200)
@@ -1730,6 +1806,44 @@ class Handler(BaseHTTPRequestHandler):
                 for k in ('api_key', 'openai_base_url', 'openai_api_key', 'openai_model'):
                     dev.cfg[k] = cfg[k]
             self._json({'ok': True, 'api_key': cfg['api_key']})
+        elif p == '/bridge/config':
+            # 保存 Chat 设备凭据（与 xiaozhi.me 配对解耦），热更新到运行中的设备并立即暴露发消息工具
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
+            except Exception:
+                body = {}
+            tok = str(body.get('device_token', '')).strip()
+            cfg = load_cfg()
+            cfg['device_token'] = tok
+            save_cfg(cfg)
+            if dev:
+                dev.cfg['device_token'] = tok
+            st = bridge_status(tok)
+            hub.push('bridge', **st)
+            self._json({'ok': st['ok'], **st})
+        elif p == '/bridge/send':
+            # 直接向指定会话发消息（不依赖麦克风/官方云，最稳的「给朋友发消息」入口）
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
+            except Exception:
+                body = {}
+            tok = (load_cfg().get('device_token') or '').strip()
+            text = str(body.get('text', '')).strip()[:200]
+            conv = str(body.get('conversation') or '').strip()
+            if not tok:
+                self._json({'ok': False, 'error': '未配置 Chat 设备凭据'})
+                return
+            if not text:
+                self._json({'ok': False, 'error': '消息内容为空'})
+                return
+            try:
+                r = bridge_call(tok, 'send', {'conversation': conv, 'text': text})
+                if r.get('ok'):
+                    hub.push('chat', who='我(发消息)', text=r.get('text', text))
+                    hub.push('status', text='已发消息到「%s」：%s' % (r.get('conversation', conv or '默认'), r.get('text', text)))
+                self._json(r)
+            except Exception as e:
+                self._json({'ok': False, 'error': str(e)[:120]})
         elif p == '/persona/apply':
             # 把自定义人设作为会话内角色设定注入当前官方云对话，立即生效
             cur = (dev.cfg.get('persona') if dev else None) or dict(DEFAULT_PERSONA)
