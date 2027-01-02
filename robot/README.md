@@ -45,6 +45,8 @@
 
    **人物设定（自定义角色）**：永久生效请在 `xiaozhi.me` 控制台 → 智能体 → 配置角色 → 角色介绍里填写（官方云人设只在控制台配置，设备协议不提供下发 system prompt 的消息）。本地配置里也可改 `persona` 字段，通过 `POST /persona/apply` 注入当前会话。
 
+   **消息自动播报（默认关闭，语音开/关）**：对着设备说「打开消息自动播报」即开启，之后每 25 秒自主轻量查一次未读（单次 `status` RPC，不经云端、不依赖麦克风）：**没有新消息时完全静默**（不显示、不朗读）；**有新消息时隐去提问、像主动消息一样提示「叮，你有 N 条新消息」并本地朗读**，且同一批未读只提醒一次。说「关闭消息自动播报」即可关闭，状态持久化到配置。开启时标题栏显示「消息播报」小徽标（非按钮，界面仍只有一个语音键）。
+
 ## 程序化接口（供脚本 / API 调用，界面无按键）
 
 以下接口保留，供高级用法与自动化调用；普通使用全部通过语音 AI 完成。
@@ -53,6 +55,7 @@
 - **直接发消息**：`POST /bridge/send`（JSON `{"conversation":"","text":"..."}`，`conversation` 留空即发同学私聊，不依赖麦克风）；`GET /bridge` 查会话与状态；`POST /bridge/config` 保存 `device_token`。
 - **通话/语音**：`POST /call/start`、`POST /call/end`（即唯一按钮的动作）、`POST /stream/on|off`。
 - **人设**：`GET/POST /persona`、`POST /persona/apply`。
+- **消息自动播报**：`GET /broadcast`（查开关状态）、`POST /broadcast/on`、`POST /broadcast/off`、`POST /broadcast/check`（手动触发一次检查，不改变开关）。
 
 ## OpenAI 兼容 API（本地路由 / 可暴露公网）
 

@@ -39,6 +39,14 @@ FRAME_MS = 20          # 小智标准 20ms 帧：每帧 320 样本 → 1 个 OPU
 FRAME_SAMPLES = int(SR_UP * FRAME_MS / 1000)
 VAD_SILENCE_MS = 480   # 本地 VAD 断句阈值：说完停顿这么久就主动让云端立即出转写
 VAD_TH = 0.0012        # 本地 VAD 人声能量阈值（原始信号，高于 1.5e-5 底噪约 80 倍）
+BROADCAST_INTERVAL = 25  # 消息自动播报：每 25 秒自主轻量检查一次未读（默认关闭）
+
+# 语音开关「消息自动播报」的指令关键词（去空格标点后匹配）
+BROADCAST_ON_KW = ('打开消息自动播报', '开启消息自动播报', '打开自动播报', '开启自动播报',
+                   '消息自动播报打开', '自动播报打开', '开启新消息提醒', '打开新消息提醒')
+BROADCAST_OFF_KW = ('关闭消息自动播报', '关掉消息自动播报', '关闭自动播报', '关掉自动播报',
+                    '消息自动播报关闭', '消息自动播报关掉', '自动播报关闭', '自动播报关掉',
+                    '停止消息自动播报', '关闭新消息提醒', '别播报消息', '不要自动播报')
 
 TOOLS = [
     {
@@ -116,7 +124,7 @@ def load_cfg():
     # 默认全新未绑定身份，不预置已绑定 MAC、也不预置他人 Chat 设备 token
     defaults = {**gen_identity(), 'device_token': '', 'persona': dict(DEFAULT_PERSONA),
                 'api_key': gen_api_key(), 'openai_base_url': '', 'openai_api_key': '',
-                'openai_model': 'gpt-4o-mini'}
+                'openai_model': 'gpt-4o-mini', 'auto_broadcast': False}
     loaded = {}
     if os.path.exists(CFG_PATH):
         try:
@@ -401,7 +409,7 @@ class EventHub:
             self.seq += 1
             ev = {'seq': self.seq, 'kind': kind, **data}
             self.events.append(ev)
-            if kind in ('conn', 'status', 'call', 'mute', 'activation', 'persona'):
+            if kind in ('conn', 'status', 'call', 'mute', 'activation', 'persona', 'broadcast'):
                 self.state[kind] = ev
             if len(self.events) > 300:
                 self.events = self.events[-150:]
@@ -433,6 +441,10 @@ class VirtualDevice:
         self.alive = False           # 后台保活线程是否在运行
         self.muted = False           # 通话静音
         self.call_mode = False       # 通话模式（开启后才推 mic/spk 电平）
+        self.auto_broadcast = bool(cfg.get('auto_broadcast', False))  # 消息自动播报（默认关闭）
+        self.last_broadcast_unread = 0  # 上次已播报的未读数，用于识别"新到达"消息
+        self.last_broadcast_check = 0.0 # 上次检查时间戳
+        self.broadcasting = False     # 正在本地播报提醒，避免与云端 TTS 争抢扬声器
         self.last_level = 0.0        # 电平事件节流时间戳
         self.activation = ''
         # 本地 VAD + 实时转写状态
@@ -756,7 +768,16 @@ class VirtualDevice:
                     self.pending_finalize = False
                     self.detect_pending = False
                     txt = j.get('text', '')
-                    if self.text_input_expect is not None:
+                    cmd = self._check_broadcast_cmd(txt)
+                    if cmd is not None:
+                        # 语音开/关「消息自动播报」：本地即时生效，无需云端理解该指令
+                        from_text = self.text_input_expect is not None
+                        self.text_input_expect = None
+                        self.set_auto_broadcast(cmd)
+                        if not from_text:
+                            self.hub.push('chat', who='我(语音)', text=txt)
+                        self.hub.push('status', text=('官方云已收到文字：' if from_text else '官方云识别：') + txt)
+                    elif self.text_input_expect is not None:
                         # 文本输入触发的 stt 回显，聊天区已上屏「我(文本)」，避免重复气泡
                         self.text_input_expect = None
                         self.hub.push('status', text='官方云已收到文字：' + txt)
@@ -960,6 +981,105 @@ class VirtualDevice:
         threading.Thread(target=run, daemon=True).start()
         return True
 
+    # ---------- 消息自动播报（默认关闭，语音开/关） ----------
+    def set_auto_broadcast(self, on):
+        """打开/关闭消息自动播报并持久化；开启时把未读基线清零，立即检查一次。"""
+        on = bool(on)
+        self.auto_broadcast = on
+        cfg = load_cfg()
+        cfg['auto_broadcast'] = on
+        save_cfg(cfg)
+        self.cfg['auto_broadcast'] = on
+        if on:
+            self.last_broadcast_unread = 0
+            self.last_broadcast_check = 0.0
+        hub.push('broadcast', on=on)
+        hub.push('status', text='消息自动播报已' + ('打开，有新消息会主动提醒你' if on else '关闭'))
+        return on
+
+    def _check_broadcast_cmd(self, txt):
+        """识别语音里的「打开/关闭消息自动播报」指令；返回 True/False/None。"""
+        s = ''.join(str(txt or '').split())
+        for k in ('，', '。', '！', '？', '?', '、', '~', '～', ':', '：'):
+            s = s.replace(k, '')
+        if any(k in s for k in BROADCAST_OFF_KW):
+            return False
+        if any(k in s for k in BROADCAST_ON_KW):
+            return True
+        return None
+
+    def _speak_local(self, text):
+        """本地合成并直接推扬声器播报短提醒（不经云端、不依赖麦克风）。"""
+        voice = (self.cfg.get('persona') or {}).get('voice') or 'zh-CN-XiaoxiaoNeural'
+        def run():
+            try:
+                pcm = self._tts_to_pcm(text, voice)  # 16kHz float32
+                sr = self.down_sr or SR_UP
+                if sr != SR_UP:
+                    af = av.AudioFrame.from_ndarray(pcm.reshape(1, -1).astype(np.float32),
+                                                    format='fltp', layout='mono')
+                    af.sample_rate = SR_UP
+                    rs = av.AudioResampler(format='fltp', layout='mono', rate=sr)
+                    pcm = np.concatenate([rf.to_ndarray().reshape(-1).astype(np.float32)
+                                          for rf in rs.resample(af)])
+                self.broadcasting = True
+                self.speaking = True
+                while not self.play_q.empty():
+                    try: self.play_q.get_nowait()
+                    except queue.Empty: break
+                self.play_q.put_nowait(pcm)
+                self.hub.push('face', face='talk')
+                time.sleep(len(pcm) / float(sr) + 0.35)
+            except Exception as e:
+                self.hub.push('status', text='播报合成失败：' + str(e)[:80])
+            finally:
+                self.broadcasting = False
+                self.speaking = False
+                while not self.audio_q.empty():
+                    try: self.audio_q.get_nowait()
+                    except queue.Empty: break
+                if self.stream_on and self.ws and self.loop and self.running:
+                    async def _resume():
+                        try:
+                            await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
+                                                           'state': 'start', 'mode': 'auto'}))
+                            self.hub.push('face', face='listen')
+                            self.hub.push('status', text='随时开口，继续说话…')
+                        except Exception:
+                            pass
+                    self.loop.call_soon_threadsafe(lambda: asyncio.create_task(_resume()))
+                else:
+                    self.hub.push('face', face='idle')
+        threading.Thread(target=run, daemon=True).start()
+
+    def broadcast_tick(self):
+        """自主检查新消息（单次轻量 RPC）：无新消息静默过滤（不显示不朗读）；
+        有新消息则隐去提问、以主动消息形式提示并朗读。"""
+        if not self.auto_broadcast or not self.connected or self.broadcasting:
+            return {'ok': True, 'announced': False}
+        tok = (self.cfg.get('device_token') or '').strip()
+        if not tok:
+            return {'ok': False, 'error': '未配置设备凭据'}
+        if self.speaking or self.text_busy or self.selftest_busy:
+            return {'ok': True, 'announced': False, 'busy': True}
+        try:
+            st = bridge_call(tok, 'status')
+            if not st.get('ok'):
+                return {'ok': False, 'error': st.get('error')}
+            unread = int(st.get('unread') or 0)
+            if unread < self.last_broadcast_unread:
+                self.last_broadcast_unread = unread  # 用户已读，基线回落
+            if unread <= self.last_broadcast_unread:
+                return {'ok': True, 'unread': unread, 'announced': False}
+            self.last_broadcast_unread = unread
+            tip = '叮，你有 %d 条新消息' % unread
+            self.hub.push('chat', who='赛博太白', text=tip)  # 主动消息样式，无任何提问气泡
+            self.hub.push('status', text='消息自动播报：' + tip)
+            self._speak_local(tip)
+            return {'ok': True, 'unread': unread, 'announced': True, 'tip': tip}
+        except Exception as e:
+            return {'ok': False, 'error': str(e)[:120]}
+
     def _play_tone(self, notes, step=0.13, amp=0.16):
         """本地合成柔和提示音（接通/挂断），直接推播放队列，不经云端。"""
         sr = self.down_sr or SR_UP
@@ -1112,7 +1232,7 @@ body{background:var(--paper);color:var(--ink);font-family:-apple-system,"Microso
 .sub.sys{align-self:center;background:#F4F4F5;color:var(--muted);font-size:11px;padding:5px 12px;border-radius:999px;text-align:center}
 </style></head><body>
 <div class="app" id="app">
- <div class="head"><span class="dot" id="dot"></span><span id="brandNick">赛博太白</span></div>
+ <div class="head"><span class="dot" id="dot"></span><span id="brandNick">赛博太白</span><span id="bcastBadge" style="display:none;font-size:10px;font-weight:600;color:#1D4ED8;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:999px;padding:2px 7px">消息播报</span></div>
  <div class="stage">
   <div class="shell" id="shell">
    <div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
@@ -1159,6 +1279,7 @@ async function poll(){
     else{$('pairCode').textContent=e.code;$('pairCode').classList.add('show');$('pairHint').classList.add('show')}
    }
    else if(e.kind==='persona')$('brandNick').textContent=e.nick||'赛博太白';
+   else if(e.kind==='broadcast')$('bcastBadge').style.display=e.on?'inline':'none';
   }
  }catch(e){}
  setTimeout(poll,200);
@@ -1191,6 +1312,17 @@ def start_device():
             finally:
                 dev.alive = False
         threading.Thread(target=run, daemon=True).start()
+        def broadcast_loop():
+            """消息自动播报定时轮询线程：仅在开启时按 BROADCAST_INTERVAL 轻量检查。"""
+            while dev and dev.alive:
+                time.sleep(1.0)
+                if not dev or not dev.alive or not dev.auto_broadcast:
+                    continue
+                if time.monotonic() - dev.last_broadcast_check >= BROADCAST_INTERVAL:
+                    res = dev.broadcast_tick()
+                    if not (isinstance(res, dict) and res.get('busy')):
+                        dev.last_broadcast_check = time.monotonic()
+        threading.Thread(target=broadcast_loop, daemon=True).start()
 
 
 def api_authorized(handler):
@@ -1406,6 +1538,10 @@ class Handler(BaseHTTPRequestHandler):
                         'public_url': pub})
         elif self.path.startswith('/bridge'):
             self._json(bridge_status())
+        elif self.path.startswith('/broadcast'):
+            self._json({'on': bool(dev.auto_broadcast) if dev else False,
+                        'interval': BROADCAST_INTERVAL,
+                        'last_unread': dev.last_broadcast_unread if dev else 0})
         else:
             b = HTML.encode('utf-8')
             self.send_response(200)
@@ -1433,6 +1569,15 @@ class Handler(BaseHTTPRequestHandler):
         elif p == '/call/end':
             if dev: dev.set_call(False)
             self._json({'ok': True})
+        elif p == '/broadcast/on':
+            on = dev.set_auto_broadcast(True) if dev else True
+            self._json({'ok': True, 'on': on})
+        elif p == '/broadcast/off':
+            on = dev.set_auto_broadcast(False) if dev else False
+            self._json({'ok': True, 'on': on})
+        elif p == '/broadcast/check':
+            # 手动触发一次检查（便于验证开关行为，不改变开关状态）
+            self._json(dev.broadcast_tick() if dev else {'ok': False, 'error': '设备未启动'})
         elif p.startswith('/call/mute'):
             on = p.endswith('/on') or 'on' in self.path
             if dev: dev.set_mute(on)
