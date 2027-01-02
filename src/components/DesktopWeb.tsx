@@ -145,7 +145,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   onJumpToMessage,
   onRemoveMember,
   realtimeOk,
-  appVersion = '1.6.2',
+  appVersion = '1.6.3',
 }) => {
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [rightPanelOpen, setRightPanelOpen] = useState(false);

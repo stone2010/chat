@@ -43,10 +43,14 @@ BROADCAST_INTERVAL = 25  # 消息自动播报：每 25 秒自主轻量检查一�
 
 # 语音开关「消息自动播报」的指令关键词（去空格标点后匹配）
 BROADCAST_ON_KW = ('打开消息自动播报', '开启消息自动播报', '打开自动播报', '开启自动播报',
-                   '消息自动播报打开', '自动播报打开', '开启新消息提醒', '打开新消息提醒')
+                   '消息自动播报打开', '自动播报打开', '开启新消息提醒', '打开新消息提醒',
+                   '打开自动朗读', '开启自动朗读', '自动朗读打开', '自动朗读开启',
+                   '打开自动播报消息', '打开朗读', '开启朗读')
 BROADCAST_OFF_KW = ('关闭消息自动播报', '关掉消息自动播报', '关闭自动播报', '关掉自动播报',
                     '消息自动播报关闭', '消息自动播报关掉', '自动播报关闭', '自动播报关掉',
-                    '停止消息自动播报', '关闭新消息提醒', '别播报消息', '不要自动播报')
+                    '停止消息自动播报', '关闭新消息提醒', '别播报消息', '不要自动播报',
+                    '关闭自动朗读', '关掉自动朗读', '自动朗读关闭', '自动朗读关掉',
+                    '停止自动朗读', '关闭朗读', '不要自动朗读', '别自动朗读')
 
 # 语音「撤回消息」「标记已读」指令关键词（本地即时执行，不依赖云端理解）
 RECALL_KW = ('撤回刚才发的消息', '撤回上一条消息', '撤回刚才那条', '撤回刚发的',
@@ -1321,9 +1325,13 @@ body{background:var(--paper);color:var(--ink);font-family:-apple-system,"Microso
 .paircode.show{display:inline-block}
 .pairhint{display:none;font-size:11px;color:#92400E;line-height:1.6;margin-top:8px}
 .pairhint.show{display:block}
+.bcast{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 9px 0 5px;border-radius:999px;border:1px solid var(--line);background:#F4F4F5;color:var(--muted);font:600 10.5px/1 inherit;cursor:pointer;transition:.18s;margin-left:4px}
+.bcast .knob{width:12px;height:12px;border-radius:50%;background:#A1A1AA;transition:.18s}
+.bcast.on{background:#EFF6FF;border-color:#BFDBFE;color:#1D4ED8}
+.bcast.on .knob{background:var(--brand);box-shadow:0 0 0 2px rgba(37,99,235,.18)}
 </style></head><body>
 <div class="app" id="app">
- <div class="head"><span class="dot" id="dot"></span><span id="brandNick">AI</span><span id="bcastBadge" style="display:none;font-size:10px;font-weight:600;color:#1D4ED8;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:999px;padding:2px 7px">消息播报</span></div>
+ <div class="head"><span class="dot" id="dot"></span><span id="brandNick">AI</span><button type="button" class="bcast" id="bcastBtn" role="switch" aria-checked="false" title="消息自动朗读开关（有新消息时主动提示并朗读）"><span class="knob"></span><span id="bcastText">自动朗读</span></button></div>
  <div class="stage">
   <div class="shell" id="shell">
    <div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
@@ -1343,7 +1351,7 @@ const FACES={
  happy:'<path d="M24 38 Q34 26 44 38" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M76 38 Q86 26 96 36" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M42 58 Q60 80 78 58" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/>'
 };
 const LABEL={idle:'IDLE · 待机中',listen:'LISTENING · 聆听中',think:'THINKING · 思考中',talk:'SPEAKING · 说话中',happy:'HAPPY · 完成'};
-let seq=0,rec=false,connected=false;
+let seq=0,rec=false,connected=false,bcastOn=false;
 const $=id=>document.getElementById(id);
 function face(k){$('face').innerHTML=FACES[k]||FACES.idle;$('oledLabel').textContent=LABEL[k]||(k||'').toUpperCase();if(k==='happy'||k==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}}
 async function post(p,b){return fetch(p,b===undefined?{}:b===1?{method:'POST'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>r.json())}
@@ -1353,6 +1361,12 @@ function syncBtn(){
  $('mikeText').textContent=!connected?'连接中…':(rec?'停止语音':'开始语音');
  $('dot').classList.toggle('on',connected);
 }
+function syncBcast(){
+ $('bcastBtn').classList.toggle('on',bcastOn);
+ $('bcastBtn').setAttribute('aria-checked',bcastOn?'true':'false');
+ $('bcastText').textContent=bcastOn?'自动朗读 · 开':'自动朗读';
+}
+$('bcastBtn').onclick=async()=>{const next=!bcastOn;try{const r=await post(next?'/broadcast/on':'/broadcast/off',1);bcastOn=typeof r.on==='boolean'?r.on:next;syncBcast()}catch(e){}};
 $('mike').onclick=async()=>{if(!connected)return;rec=!rec;syncBtn();await post(rec?'/call/start':'/call/end',1)};
 async function poll(){
  try{
@@ -1367,7 +1381,7 @@ async function poll(){
     else{$('pairCode').textContent=e.code;$('pairCode').classList.add('show');$('pairHint').classList.add('show')}
    }
    else if(e.kind==='persona')$('brandNick').textContent=e.nick||'AI';
-   else if(e.kind==='broadcast')$('bcastBadge').style.display=e.on?'inline':'none';
+   else if(e.kind==='broadcast'){bcastOn=!!e.on;syncBcast()}
   }
  }catch(e){}
  setTimeout(poll,200);
@@ -1392,6 +1406,7 @@ def start_device():
         cfg = load_cfg()
         dev = VirtualDevice(cfg, hub)
         dev.alive = True
+        hub.push('broadcast', on=bool(dev.auto_broadcast))  # 让网页/本地页一打开就显示真实开关状态
         def run():
             try:
                 asyncio.run(dev.run())

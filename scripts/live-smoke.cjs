@@ -69,6 +69,7 @@ async function stubSupabase(ctx) {
 
 function startMockDevice() {
   const calls = [];
+  let broadcastOn = false;
   const server = http.createServer((req, res) => {
     const url = req.url.split('?')[0];
     const cors = {
@@ -97,12 +98,25 @@ function startMockDevice() {
       );
       return;
     }
+    if (url === '/broadcast' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json', ...cors });
+      res.end(JSON.stringify({ on: broadcastOn, interval: 25, last_unread: 0 }));
+      return;
+    }
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
       calls.push({ path: url, body });
       res.writeHead(200, { 'Content-Type': 'application/json', ...cors });
-      res.end(JSON.stringify({ ok: true }));
+      if (url === '/broadcast/on') {
+        broadcastOn = true;
+        res.end(JSON.stringify({ ok: true, on: true }));
+      } else if (url === '/broadcast/off') {
+        broadcastOn = false;
+        res.end(JSON.stringify({ ok: true, on: false }));
+      } else {
+        res.end(JSON.stringify({ ok: true }));
+      }
     });
   });
   return new Promise((resolve) => {
@@ -125,14 +139,14 @@ function startMockDevice() {
     const page = await ctx.newPage();
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e)));
-    await page.addInitScript(({ session, uid }) => {
+    await page.addInitScript(({ session }) => {
       try {
         localStorage.setItem('chat_auth_token', JSON.stringify(session));
-        localStorage.setItem('chat_live_device_url', 'http://127.0.0.1:8767');
+        localStorage.removeItem('chat_live_device_url');
         localStorage.removeItem('chat_live_api_key');
         localStorage.setItem('chat_onboarding_v1', '1');
       } catch {}
-    }, { session: FAKE_SESSION, uid: FAKE_UID });
+    }, { session: FAKE_SESSION });
     await page.goto(APP_URL, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('nav[aria-label="主导航"]', { timeout: 20000 });
     const entry = page.locator('[data-testid="desktop-live-entry"]');
@@ -147,21 +161,29 @@ function startMockDevice() {
     assert(!bodyText.includes('未检测到本地语音设备服务'), '已连接本地设备服务（非离线引导页）');
     assert(bodyText.includes('待机中') || bodyText.includes('聆听中') || bodyText.includes('说话中') || bodyText.includes('思考中'), 'OLED 表情面板已渲染');
     const label0 = (await micBtn.innerText()).trim();
-    assert(label0.includes('开始语音'), '已配对且已连接：主按钮显示「开始语音」，实际=' + JSON.stringify(label0));
+    assert(
+      label0.includes('开始语音') || label0.includes('停止语音'),
+      '已配对且已连接：主按钮可用，实际=' + JSON.stringify(label0),
+    );
     assert((await page.locator('.sub, #subs').count()) === 0, '页面没有任何文字聊天记录区');
-    // 开始语音 → 停止语音
-    await micBtn.click();
-    await page.waitForFunction(
-      () => document.querySelector('[data-testid="live-mic-btn"]')?.textContent?.includes('停止语音'),
-      { timeout: 5000 },
-    );
-    assert(true, '点击主按钮后切换为「停止语音」');
-    await micBtn.click();
-    await page.waitForFunction(
-      () => document.querySelector('[data-testid="live-mic-btn"]')?.textContent?.includes('开始语音'),
-      { timeout: 5000 },
-    );
-    assert(true, '再次点击恢复「开始语音」');
+    assert((await page.locator('[data-testid="live-broadcast-toggle"]').count()) === 1, '显示「消息自动朗读」开关');
+    if (label0.includes('开始语音')) {
+      // 当前没有进行中的语音会话时才做 开始→停止 切换，避免打断正在使用中的语音
+      await micBtn.click();
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="live-mic-btn"]')?.textContent?.includes('停止语音'),
+        { timeout: 5000 },
+      );
+      assert(true, '点击主按钮后切换为「停止语音」');
+      await micBtn.click();
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="live-mic-btn"]')?.textContent?.includes('开始语音'),
+        { timeout: 5000 },
+      );
+      assert(true, '再次点击恢复「开始语音」');
+    } else {
+      console.log('  ok - 检测到设备正在语音会话中，跳过主按钮切换以免打断');
+    }
     await page.screenshot({ path: path.join(__dirname, '..', '..', 'live-chat-smoke.png') });
     assert(errors.length === 0, '无 JS 运行时报错' + (errors.length ? ': ' + errors.join(' | ') : ''));
     await ctx.close();
@@ -180,8 +202,10 @@ function startMockDevice() {
     await page.addInitScript(({ session, base }) => {
       try {
         localStorage.setItem('chat_auth_token', JSON.stringify(session));
-        localStorage.setItem('chat_live_device_url', base);
+        localStorage.removeItem('chat_live_device_url');
         localStorage.removeItem('chat_live_api_key');
+        // 仅测试用的静默覆盖：把设备服务指向本次模拟端口
+        window.__CHAT_LIVE_BASE__ = base;
       } catch {}
     }, { session: FAKE_SESSION, base: mockBase });
     await page.goto(APP_URL, { waitUntil: 'domcontentloaded' });
@@ -190,17 +214,38 @@ function startMockDevice() {
     await page.waitForSelector('[data-testid="live-mic-btn"]', { timeout: 10000 });
     await page.waitForTimeout(1200);
     const mainText = await page.locator('main').innerText();
-    assert(mainText.includes('请先在 xiaozhi.me 配置配对码'), '展示配对引导卡片');
+    assert(mainText.includes('在 xiaozhi.me 输入这个 6 位配对码'), '展示配对引导卡片');
     assert(mainText.includes('482913'), '展示 6 位配对码 482913');
+    assert((await page.locator('[data-testid="live-pair-code"]').innerText()).trim() === '482913', '配对码单独展示');
     assert(mainText.includes('添加设备') && mainText.includes('输入上面的 6 位配对码'), '给出 xiaozhi.me 操作步骤');
+    assert(!mainText.includes('本地设备服务地址') && !mainText.includes('API Key'), '页面不再出现本地地址/API Key 配置');
+    assert((await page.getByRole('button', { name: '连接设置' }).count()) === 0, '不再提供连接设置入口');
     const micBtn = page.locator('[data-testid="live-mic-btn"]');
     assert(await micBtn.isDisabled(), '未配对时语音主按钮禁用');
     assert((await micBtn.innerText()).includes('等待配对'), '按钮文案为「等待配对」');
     const link = page.locator('a[href="https://xiaozhi.me/console/agents"]');
-    assert((await link.count()) === 1, '提供「打开 xiaozhi.me」链接');
+    assert((await link.count()) === 1, '提供 xiaozhi.me 官网配对链接');
+    assert((await link.innerText()).includes('去 xiaozhi.me 配对'), '官网链接文案清晰');
     await page.getByRole('button', { name: '我已配对，重新检测' }).click();
     await page.waitForTimeout(600);
     assert(mock.calls.some((c) => c.path === '/pair/check'), '点击重新检测会请求 /pair/check');
+    // 消息自动朗读开关
+    const toggle = page.locator('[data-testid="live-broadcast-toggle"]');
+    assert((await toggle.count()) === 1, '显示「消息自动朗读」开关');
+    assert((await page.locator('main').innerText()).includes('消息自动朗读'), '页面有「消息自动朗读」标签与说明');
+    assert((await toggle.getAttribute('aria-checked')) === 'false', '开关默认关闭');
+    await toggle.click();
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="live-broadcast-toggle"]')?.getAttribute('aria-checked') === 'true',
+      { timeout: 5000 },
+    );
+    assert(mock.calls.some((c) => c.path === '/broadcast/on'), '打开开关会请求 /broadcast/on');
+    await toggle.click();
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="live-broadcast-toggle"]')?.getAttribute('aria-checked') === 'false',
+      { timeout: 5000 },
+    );
+    assert(mock.calls.some((c) => c.path === '/broadcast/off'), '关闭开关会请求 /broadcast/off');
     assert(errors.length === 0, '无 JS 运行时报错' + (errors.length ? ': ' + errors.join(' | ') : ''));
     await page.screenshot({ path: path.join(__dirname, '..', '..', 'live-chat-pairing-smoke.png') });
     await ctx.close();

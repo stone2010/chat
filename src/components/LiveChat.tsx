@@ -4,8 +4,6 @@ import { Icon } from './Icon';
 type FaceKey = 'idle' | 'listen' | 'think' | 'talk' | 'happy';
 
 const DEFAULT_BASE = 'http://127.0.0.1:8767';
-const LS_BASE = 'chat_live_device_url';
-const LS_KEY = 'chat_live_api_key';
 const XIAOZHI_URL = 'https://xiaozhi.me/console/agents';
 
 const FACE_LABELS: Record<FaceKey, string> = {
@@ -60,11 +58,17 @@ function normalizeFace(v: unknown): FaceKey {
   return v === 'listen' || v === 'think' || v === 'talk' || v === 'happy' ? v : 'idle';
 }
 
-function normBase(raw: string): string {
-  const s = raw.trim().replace(/\/+$/, '');
-  if (!s) return DEFAULT_BASE;
-  return /^https?:\/\//i.test(s) ? s : `http://${s}`;
+/**
+ * 设备服务固定在本机 127.0.0.1:8767，页面上不再暴露地址配置；
+ * 仅保留 window.__CHAT_LIVE_BASE__ 作为自动化测试时的静默覆盖入口。
+ */
+function resolveBase(): string {
+  const override = typeof window !== 'undefined' ? (window as any).__CHAT_LIVE_BASE__ : '';
+  const raw = typeof override === 'string' ? override.trim().replace(/\/+$/, '') : '';
+  return raw || DEFAULT_BASE;
 }
+
+const BASE = resolveBase();
 
 async function fetchJson(url: string, init: RequestInit = {}, timeoutMs = 4000): Promise<any> {
   const ctrl = new AbortController();
@@ -81,14 +85,9 @@ async function fetchJson(url: string, init: RequestInit = {}, timeoutMs = 4000):
 /**
  * Live 聊天：全语音对话入口。
  * 真正的音频链路（麦克风 → Opus → 小智官方云 → 扬声器）跑在用户电脑上的本地虚拟设备服务，
- * 本页面通过 HTTP 事件流与它同步状态，并要求用户先在 xiaozhi.me 用配对码绑定自己的智能体。
+ * 本页面通过 HTTP 事件流与它同步状态；配对只需把页面上的 6 位配对码填到 xiaozhi.me 官网。
  */
 export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
-  const [base, setBase] = useState<string>(() => normBase(localStorage.getItem(LS_BASE) || DEFAULT_BASE));
-  const [apiKey, setApiKey] = useState<string>(() => localStorage.getItem(LS_KEY) || '');
-  const [draftBase, setDraftBase] = useState(base);
-  const [draftKey, setDraftKey] = useState(apiKey);
-  const [showSettings, setShowSettings] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
 
   const [online, setOnline] = useState<boolean | null>(null);
@@ -100,11 +99,13 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
   const [rec, setRec] = useState(false);
   const [broadcast, setBroadcast] = useState(false);
   const [callBusy, setCallBusy] = useState(false);
+  const [broadcastBusy, setBroadcastBusy] = useState(false);
   const [pairBusy, setPairBusy] = useState<'check' | 'reset' | null>(null);
   const [copied, setCopied] = useState(false);
 
   const seqRef = useRef(0);
   const instanceRef = useRef('');
+  const broadcastLoadedRef = useRef(false);
 
   const applyEvents = useCallback((events: any[]) => {
     for (const e of events) {
@@ -138,25 +139,28 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
     let timer = 0;
     seqRef.current = 0;
     instanceRef.current = '';
+    broadcastLoadedRef.current = false;
     setOnline(null);
     setConnected(false);
     setRec(false);
     setStatus('正在连接本地语音设备…');
 
-    const authHeaders = (): Record<string, string> =>
-      apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
-
     const tick = async () => {
       if (stopped) return;
       let delay = 1500;
       try {
-        const data = await fetchJson(
-          `${base}/events?since=${seqRef.current}`,
-          { headers: authHeaders() },
-          2500,
-        );
+        const data = await fetchJson(`${BASE}/events?since=${seqRef.current}`, {}, 2500);
         if (stopped) return;
         setOnline(true);
+        if (!broadcastLoadedRef.current) {
+          broadcastLoadedRef.current = true;
+          // 首次连接时主动读取「消息自动朗读」开关的真实状态（服务重启后事件重放里可能没有）
+          fetchJson(`${BASE}/broadcast`, {}, 2500)
+            .then((r) => {
+              if (!stopped && r && typeof r.on === 'boolean') setBroadcast(r.on);
+            })
+            .catch(() => undefined);
+        }
         const inst = typeof data.instance === 'string' ? data.instance : '';
         if (inst && instanceRef.current && inst !== instanceRef.current) {
           // 本地设备服务重启过：事件序号归零，从头同步状态
@@ -182,19 +186,16 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [base, apiKey, retryNonce, applyEvents]);
+  }, [retryNonce, applyEvents]);
 
   const post = useCallback(
-    async (path: string, body: Record<string, unknown> = {}) => {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      return fetchJson(
-        `${base}${path}`,
-        { method: 'POST', headers, body: JSON.stringify(body) },
+    async (path: string, body: Record<string, unknown> = {}) =>
+      fetchJson(
+        `${BASE}${path}`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
         6000,
-      );
-    },
-    [base, apiKey],
+      ),
+    [],
   );
 
   const toggleCall = async () => {
@@ -208,6 +209,20 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
       setStatus('操作失败，请确认本地设备服务仍在运行');
     } finally {
       setCallBusy(false);
+    }
+  };
+
+  const toggleBroadcast = async () => {
+    if (!online || broadcastBusy) return;
+    setBroadcastBusy(true);
+    const next = !broadcast;
+    try {
+      const r = await post(next ? '/broadcast/on' : '/broadcast/off');
+      setBroadcast(typeof r?.on === 'boolean' ? r.on : next);
+    } catch {
+      setStatus('切换自动朗读失败，请确认本地设备服务仍在运行');
+    } finally {
+      setBroadcastBusy(false);
     }
   };
 
@@ -246,18 +261,6 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
     } catch {
       // clipboard unavailable
     }
-  };
-
-  const saveConnection = () => {
-    const nb = normBase(draftBase);
-    const nk = draftKey.trim();
-    setBase(nb);
-    setApiKey(nk);
-    setDraftBase(nb);
-    localStorage.setItem(LS_BASE, nb);
-    if (nk) localStorage.setItem(LS_KEY, nk);
-    else localStorage.removeItem(LS_KEY);
-    setShowSettings(false);
   };
 
   const needsPairing = paired === false;
@@ -307,19 +310,6 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
             <span className={`h-1.5 w-1.5 rounded-full ${pillDot}`} />
             {pillLabel}
           </span>
-          <button
-            type="button"
-            onClick={() => {
-              setDraftBase(base);
-              setDraftKey(apiKey);
-              setShowSettings((v) => !v);
-            }}
-            aria-label="连接设置"
-            className="flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12px] font-medium text-md-secondary transition hover:bg-md-container hover:text-md-on-surface"
-          >
-            <Icon name="settings" size={15} />
-            <span className="hidden sm:inline">设置</span>
-          </button>
         </div>
       </div>
 
@@ -329,7 +319,6 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
             <div className="flex flex-col items-center gap-3 py-16 text-center">
               <span className="h-8 w-8 animate-spin rounded-full border-[3px] border-md-sel border-t-md-primary" />
               <p className="text-[13px] text-md-secondary">正在连接本地语音设备…</p>
-              <p className="text-[11px] text-md-tertiary">默认地址 {DEFAULT_BASE}</p>
             </div>
           )}
 
@@ -340,13 +329,13 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
               </div>
               <h2 className="mt-4 text-[16px] font-semibold text-md-on-surface">未检测到本地语音设备服务</h2>
               <p className="mt-2 text-[13px] leading-relaxed text-md-secondary">
-                Live 聊天使用你电脑上的麦克风和语音链路。请先在电脑上启动虚拟设备服务：
+                Live 聊天使用这台电脑上的麦克风和语音链路。请先在电脑上启动虚拟设备服务：
               </p>
               <pre className="mt-3 overflow-x-auto rounded-xl bg-md-container px-4 py-3 text-left font-mono text-[12px] text-md-on-surface">
                 python 赛博太白-虚拟设备.py
               </pre>
               <p className="mt-2 text-[12px] leading-relaxed text-md-tertiary">
-                启动后本页面会自动连接（默认 {DEFAULT_BASE}）。如果你改过端口，请在「设置」里修改设备服务地址。
+                启动后本页面会自动连接。如果是在手机或别的电脑上打开，请在运行该服务的电脑上打开本页面。
               </p>
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                 <button
@@ -356,50 +345,24 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                 >
                   重新连接
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setShowSettings(true)}
-                  className="h-10 rounded-full border border-dw-border px-5 text-[13px] font-medium text-md-secondary transition hover:bg-md-container"
-                >
-                  设置地址
-                </button>
               </div>
             </div>
           )}
 
           {online === true && (
             <>
-              {/* OLED 表情面板 */}
-              <div className="w-full max-w-[340px] rounded-[26px] border border-dw-border bg-md-surface p-5 shadow-[0_8px_24px_rgba(24,24,27,.05)]">
-                <div className="relative flex h-[170px] items-center justify-center overflow-hidden rounded-2xl bg-[#0C1116] shadow-[inset_0_0_40px_rgba(124,224,195,0.08)]">
-                  <svg
-                    viewBox="0 0 120 92"
-                    className="h-[108px] w-[140px] drop-shadow-[0_0_7px_rgba(124,224,195,0.45)]"
-                    aria-hidden="true"
-                  >
-                    {FACE_PATHS[face]}
-                  </svg>
-                  <div className="absolute bottom-2.5 left-0 right-0 text-center font-mono text-[9px] tracking-[0.12em] text-[#6EE7C8]">
-                    {FACE_LABELS[face]}
-                  </div>
-                </div>
-                <p className="mt-3 min-h-[36px] px-1 text-center text-[12px] leading-relaxed text-md-secondary">
-                  {status || '等待指令…'}
-                </p>
-                {broadcast && (
-                  <div className="mt-1 text-center text-[11px] font-medium text-brand-500">消息自动播报已开启</div>
-                )}
-              </div>
-
-              {/* 配对引导：必须由用户自己在 xiaozhi.me 输入配对码 */}
+              {/* 配对引导：页面上直接给 6 位配对码，用户去 xiaozhi.me 官网输入即可 */}
               {needsPairing && (
                 <div className="w-full rounded-3xl border border-amber-500/30 bg-amber-500/[0.07] p-5">
                   <div className="flex items-center gap-2 text-[13px] font-semibold text-amber-700 dark:text-amber-300">
                     <Icon name="key" size={16} />
-                    请先在 xiaozhi.me 配置配对码
+                    在 xiaozhi.me 输入这个 6 位配对码
                   </div>
                   <div className="mt-3 flex items-center justify-center gap-2">
-                    <div className="rounded-xl border border-dashed border-amber-500 bg-white px-4 py-2 font-mono text-[30px] font-bold leading-none tracking-[0.16em] text-amber-700 dark:bg-black/20 dark:text-amber-300">
+                    <div
+                      data-testid="live-pair-code"
+                      className="rounded-xl border border-dashed border-amber-500 bg-white px-5 py-2.5 font-mono text-[34px] font-bold leading-none tracking-[0.18em] text-amber-700 dark:bg-black/20 dark:text-amber-300"
+                    >
                       {code || '······'}
                     </div>
                     <button
@@ -411,21 +374,21 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                       {copied ? '已复制' : '复制'}
                     </button>
                   </div>
-                  <ol className="mt-4 list-decimal space-y-1.5 pl-5 text-[12.5px] leading-relaxed text-amber-900/90 dark:text-amber-200/90">
+                  <a
+                    href={XIAOZHI_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mt-4 flex h-11 w-full items-center justify-center gap-1.5 rounded-full bg-amber-600 text-[13.5px] font-medium text-white transition hover:bg-amber-700"
+                  >
+                    去 xiaozhi.me 配对 <Icon name="open_in_new" size={15} />
+                  </a>
+                  <ol className="mt-3 list-decimal space-y-1 pl-5 text-[12px] leading-relaxed text-amber-900/90 dark:text-amber-200/90">
                     <li>打开 xiaozhi.me 并登录你自己的账号</li>
                     <li>进入「控制台 → 智能体 → 添加设备」</li>
                     <li>输入上面的 6 位配对码，完成绑定</li>
                     <li>回到这里点「我已配对，重新检测」</li>
                   </ol>
-                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                    <a
-                      href={XIAOZHI_URL}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex h-9 items-center gap-1.5 rounded-full bg-amber-600 px-4 text-[12.5px] font-medium text-white transition hover:bg-amber-700"
-                    >
-                      打开 xiaozhi.me <Icon name="open_in_new" size={14} />
-                    </a>
+                  <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
                       onClick={recheckPair}
@@ -445,6 +408,55 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                   </div>
                 </div>
               )}
+
+              {/* OLED 表情面板 */}
+              <div className="w-full max-w-[340px] rounded-[26px] border border-dw-border bg-md-surface p-5 shadow-[0_8px_24px_rgba(24,24,27,.05)]">
+                <div className="relative flex h-[170px] items-center justify-center overflow-hidden rounded-2xl bg-[#0C1116] shadow-[inset_0_0_40px_rgba(124,224,195,0.08)]">
+                  <svg
+                    viewBox="0 0 120 92"
+                    className="h-[108px] w-[140px] drop-shadow-[0_0_7px_rgba(124,224,195,0.45)]"
+                    aria-hidden="true"
+                  >
+                    {FACE_PATHS[face]}
+                  </svg>
+                  <div className="absolute bottom-2.5 left-0 right-0 text-center font-mono text-[9px] tracking-[0.12em] text-[#6EE7C8]">
+                    {FACE_LABELS[face]}
+                  </div>
+                </div>
+                <p className="mt-3 min-h-[36px] px-1 text-center text-[12px] leading-relaxed text-md-secondary">
+                  {status || '等待指令…'}
+                </p>
+              </div>
+
+              {/* 消息自动朗读开关 */}
+              <div className="flex w-full max-w-[340px] items-center justify-between gap-3 rounded-2xl border border-dw-border bg-md-surface px-4 py-3">
+                <div className="min-w-0 text-left">
+                  <div className="text-[12.5px] font-medium text-md-on-surface">消息自动朗读</div>
+                  <div className="mt-0.5 text-[11px] leading-snug text-md-tertiary">
+                    {broadcast ? '已开启：有新消息时会主动提示并朗读' : '已关闭：有新消息时保持静默，默认关闭'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={broadcast}
+                  aria-label="消息自动朗读"
+                  data-testid="live-broadcast-toggle"
+                  disabled={broadcastBusy}
+                  onClick={toggleBroadcast}
+                  className={`relative flex h-[26px] w-[46px] shrink-0 items-center rounded-full border transition-colors disabled:opacity-60 ${
+                    broadcast ? 'border-brand-500 bg-brand-500' : 'border-dw-border bg-md-container-high'
+                  }`}
+                >
+                  <span
+                    className={`absolute rounded-full transition-all ${
+                      broadcast
+                        ? 'left-[22px] h-[20px] w-[20px] bg-white shadow-sm'
+                        : 'left-[3px] h-[18px] w-[18px] bg-md-tertiary'
+                    }`}
+                  />
+                </button>
+              </div>
 
               {/* 唯一主按键：开始 / 停止语音 */}
               <div className="flex flex-col items-center gap-3">
@@ -474,55 +486,6 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                 </p>
               </div>
             </>
-          )}
-
-          {/* 连接设置 */}
-          {showSettings && (
-            <div className="w-full rounded-2xl border border-dw-border bg-md-surface p-4">
-              <div className="text-[12.5px] font-semibold text-md-on-surface">连接设置</div>
-              <label className="mt-3 block text-[11.5px] text-md-secondary">本地设备服务地址</label>
-              <input
-                value={draftBase}
-                onChange={(e) => setDraftBase(e.target.value)}
-                placeholder={DEFAULT_BASE}
-                className="mt-1 h-9 w-full rounded-xl border border-dw-border bg-md-bg px-3 font-mono text-[12px] text-md-on-surface outline-none focus:border-brand-500"
-              />
-              <label className="mt-3 block text-[11.5px] text-md-secondary">
-                API Key（可选，仅当设备服务不在本机或开启了鉴权时填写）
-              </label>
-              <input
-                value={draftKey}
-                onChange={(e) => setDraftKey(e.target.value)}
-                placeholder="留空即可"
-                className="mt-1 h-9 w-full rounded-xl border border-dw-border bg-md-bg px-3 font-mono text-[12px] text-md-on-surface outline-none focus:border-brand-500"
-              />
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                <a
-                  href={base}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-[12px] text-brand-500 hover:underline"
-                >
-                  在独立窗口打开本地设备页 <Icon name="open_in_new" size={13} />
-                </a>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowSettings(false)}
-                    className="h-8 rounded-full px-3 text-[12px] text-md-secondary hover:bg-md-container"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    onClick={saveConnection}
-                    className="h-8 rounded-full bg-brand-500 px-4 text-[12px] font-medium text-white hover:bg-brand-600"
-                  >
-                    保存并连接
-                  </button>
-                </div>
-              </div>
-            </div>
           )}
         </div>
       </div>
