@@ -1,3 +1,4 @@
+import { APP_VERSION as APP_VERSION_CONST } from './lib/version';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ConversationItem, FriendData, MessageItem, SupabaseConfig, UserProfile } from './lib/types';
 import { formatMessagePreview } from './lib/types';
@@ -55,7 +56,7 @@ function useIsDesktop(breakpoint = 960): boolean {
 type Screen = 'loading' | 'onboarding' | 'setup' | 'auth' | 'main';
 const DRAFT_PREFIX = 'chat_draft_v1:';
 const PENDING_INVITE_KEY = 'chat_pending_invite_uid';
-const APP_VERSION = '1.7.0';
+const APP_VERSION = APP_VERSION_CONST;
 
 function shouldShowLandingInitially(): boolean {
   if (typeof window === 'undefined') return false;

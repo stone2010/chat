@@ -1,9 +1,21 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { readFileSync } from 'node:fs';
+
+/** 构建时输出 version.json（取 package.json 的 version），供页面版本自检使用 */
+function emitVersionJson(): Plugin {
+  return {
+    name: 'emit-version-json',
+    generateBundle() {
+      const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8'));
+      this.emitFile({ type: 'asset', fileName: 'version.json', source: JSON.stringify({ version: pkg.version }) });
+    },
+  };
+}
 
 export default defineConfig({
   base: './',
-  plugins: [react()],
+  plugins: [react(), emitVersionJson()],
   build: {
     target: 'es2020',
     chunkSizeWarningLimit: 1200,

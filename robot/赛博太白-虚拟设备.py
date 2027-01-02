@@ -32,7 +32,7 @@ SUPABASE = 'https://bbfxexlojtsnbzlidnvg.supabase.co'
 ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJiZnhleGxvanRzbmJ6bGlkbnZnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc3MTgwNDUsImV4cCI6MjExMzI5NDA0NX0.pyRdi-_QRtIjeRoiwOmVpMo968Ofe2EvKmzo2x9HdEU'
 DEFAULT_DEVICE_TOKEN = ''  # 真实凭据只存本地 gitignored 配置，不写进脚本/仓库
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '赛博太白-设备配置.json')
-PORT = 8767
+PORT = int(os.environ.get('CHAT_PORT') or 8767)
 
 SR_UP = 16000
 FRAME_MS = 20          # 小智标准 20ms 帧：每帧 320 样本 → 1 个 OPUS 包匀速发送，避免 60ms 帧突发 3 包造成服务端抖动
@@ -565,6 +565,7 @@ class VirtualDevice:
         self.stream_in = None
         self.stream_out = None
         self.loop = None
+        self.want_stop = False      # 休眠请求：断开云端并释放音频后保留本地 HTTP 监听
 
     # ---------- 音频 ----------
     def start_audio(self):
@@ -848,7 +849,7 @@ class VirtualDevice:
     async def run(self):
         self.loop = asyncio.get_running_loop()
         backoff = 1.0
-        while True:
+        while not self.want_stop:
             try:
                 cfg = ota(self.cfg)
                 ws_url = (cfg.get('websocket') or {}).get('url') or WS_URL_FALLBACK
@@ -929,6 +930,8 @@ class VirtualDevice:
                 self.ws = None
                 self.hub.push('status', text='连接中断，自动重连中…（%s）' % str(e)[:90])
                 self.hub.push('conn', ok=False, sid=None)
+            if self.want_stop:
+                break
             await asyncio.sleep(backoff)
             backoff = min(6.0, backoff * 1.5)
 
@@ -1709,15 +1712,29 @@ def start_device():
         cfg = load_cfg()
         dev = VirtualDevice(cfg, hub)
         dev.alive = True
+        dev.want_stop = False
         hub.push('broadcast', on=bool(dev.auto_broadcast))  # 让网页/本地页一打开就显示真实开关状态
         def run():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
             try:
-                asyncio.run(dev.run())
+                task = loop.create_task(dev.run())
+                try:
+                    loop.run_until_complete(task)
+                except asyncio.CancelledError:
+                    pass
             except Exception as e:
                 hub.push('status', text='服务异常，正在重启…（%s）' % str(e)[:150])
                 hub.push('conn', ok=False, sid=None)
             finally:
                 dev.alive = False
+                dev.connected = False
+                dev.running = False
+                dev.ws = None
+                try:
+                    loop.close()
+                except Exception:
+                    pass
         threading.Thread(target=run, daemon=True).start()
         def broadcast_loop():
             """消息自动播报定时轮询线程：仅在开启时按 BROADCAST_INTERVAL 轻量检查。"""
@@ -1730,6 +1747,43 @@ def start_device():
                     if not (isinstance(res, dict) and res.get('busy')):
                         dev.last_broadcast_check = time.monotonic()
         threading.Thread(target=broadcast_loop, daemon=True).start()
+
+
+def stop_device():
+    """休眠：断开官方云、关闭麦克风与音频，但保留本地 HTTP 监听；下次打开 Live 页面自动唤醒。"""
+    global dev
+    d = dev
+    if not d or not d.alive:
+        return
+    d.want_stop = True
+    d.call_mode = False
+    d.stream_on = False
+    d.speaking = False
+    d.want_stream = False
+    try:
+        loop = d.loop
+        if loop and loop.is_running():
+            def _cancel():
+                for t in asyncio.all_tasks(loop):
+                    t.cancel()
+            loop.call_soon_threadsafe(_cancel)
+    except Exception:
+        pass
+    try:
+        d.stop_audio()
+    except Exception:
+        pass
+    hub.push('conn', ok=False, sid=None)
+    hub.push('face', face='idle')
+
+
+def maybe_wake_device():
+    """任意本地接口访问（例如打开 Live 页面轮询 /events）都会唤醒休眠中的语音设备。"""
+    if dev is None or not dev.alive:
+        try:
+            start_device()
+        except Exception as e:
+            print('[赛博太白] 唤醒语音服务失败：%s' % e, flush=True)
 
 
 def api_authorized(handler):
@@ -1937,6 +1991,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         global LAST_HTTP
         LAST_HTTP = time.monotonic()
+        maybe_wake_device()
         p = self.path.split('?')[0]
         if p.startswith('/v1/'):
             if handle_openai(self, p):
@@ -1972,7 +2027,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'default_reply': cfg.get('default_reply') or '',
                         'auto_broadcast': bool(dev.auto_broadcast) if dev else bool(cfg.get('auto_broadcast'))})
         elif self.path.startswith('/broadcast'):
-            self._json({'on': bool(dev.auto_broadcast) if dev else False,
+            cfg = load_cfg()
+            self._json({'on': bool(dev.auto_broadcast) if dev else bool(cfg.get('auto_broadcast')),
                         'interval': BROADCAST_INTERVAL,
                         'last_unread': dev.last_broadcast_unread if dev else 0})
         else:
@@ -1987,6 +2043,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         global LAST_HTTP
         LAST_HTTP = time.monotonic()
+        maybe_wake_device()
         p = self.path.split('?')[0]
         if p.startswith('/v1/'):
             if handle_openai(self, p):
@@ -2238,30 +2295,45 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-IDLE_EXIT_SECONDS = 45  # 没有网页访问且不在通话时，空闲这么久自动退出进程
+IDLE_EXIT_SECONDS = int(os.environ.get('CHAT_IDLE_SECONDS') or 45)  # 无网页访问且不在通话时，空闲这么久进入休眠
 
 
 def _idle_watchdog():
-    """按需运行：Live 页面开着时每 300ms 轮询一次 /events，空闲计时不断刷新；
-    页面关闭或离开 Live 后 IDLE_EXIT_SECONDS 秒无访问且不在通话/播报中，进程自动退出。"""
+    """按需运行：Live 页面开着时每 300ms 轮询一次 /events，空闲计时不断刷新，设备保持在线；
+    页面关闭或离开 Live 后 IDLE_EXIT_SECONDS 秒无访问且不在通话/播报中，设备进入休眠：
+    断开官方云、关闭麦克风与音频（不占麦克风、不连云、不朗读），只保留本地 HTTP 监听，
+    下次打开 Live 页面时自动唤醒。"""
     while True:
-        time.sleep(5)
+        time.sleep(2)
         if time.monotonic() - LAST_HTTP < IDLE_EXIT_SECONDS:
             continue
-        if dev and (dev.call_mode or dev.stream_on or dev.broadcasting or dev.text_busy or dev.selftest_busy):
+        d = dev
+        if d and (d.call_mode or d.stream_on or d.broadcasting or d.text_busy or d.selftest_busy):
             continue
-        try:
-            if dev:
-                dev.set_call(False)
-                dev.stop_audio()
-        except Exception:
-            pass
-        print('[赛博太白] 空闲超过 %d 秒且未在通话，自动退出语音服务' % IDLE_EXIT_SECONDS, flush=True)
-        os._exit(0)
+        if d and d.alive:
+            try:
+                stop_device()
+                print('[赛博太白] 空闲超过 %d 秒，语音服务进入休眠（不占麦克风、不连云）' % IDLE_EXIT_SECONDS, flush=True)
+            except Exception as e:
+                print('[赛博太白] 进入休眠失败：%r' % e, flush=True)
+
+
+def _service_already_running():
+    import socket
+    try:
+        with socket.create_connection(('127.0.0.1', PORT), timeout=0.6):
+            return True
+    except OSError:
+        return False
 
 
 if __name__ == '__main__':
-    start_device()
+    # 单实例：开机自启与手动运行同时存在时，只保留先启动的那一个
+    if _service_already_running():
+        print('[赛博太白] 语音服务已在运行（127.0.0.1:%d），无需重复启动' % PORT, flush=True)
+        os._exit(0)
+    # 启动后不主动连接官方云：首次有页面/接口访问（如打开 Live 聊天）时才唤醒设备；
+    # 进程常驻仅提供本地 HTTP 接口，空闲时休眠（不占麦克风、不连云、不朗读）。
     threading.Thread(target=_idle_watchdog, daemon=True).start()
-    print('[赛博太白] 虚拟设备服务就绪 http://127.0.0.1:%d' % PORT, flush=True)
+    print('[赛博太白] 虚拟设备服务就绪 http://127.0.0.1:%d（打开 Live 页面自动唤醒）' % PORT, flush=True)
     ThreadingHTTPServer(('127.0.0.1', PORT), Handler).serve_forever()

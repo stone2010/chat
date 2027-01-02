@@ -219,6 +219,8 @@ async function openLiveWithMock(browser, mock, extraInit = {}) {
       const { ctx, page, errors } = await openLiveWithMock(browser, mock);
       const entryText = await page.locator('[data-testid="desktop-live-entry"]').innerText();
       assert(entryText.includes('Live 聊天'), '左侧导航出现「Live 聊天」入口');
+      const sideText = await page.locator('aside').innerText();
+      assert(/v1\.7\.1/.test(sideText), '侧栏版本号为 v1.7.1（便于确认不是旧缓存页面）');
       assert(await page.getByRole('heading', { name: 'Live 聊天' }).isVisible(), '主区域标题为 Live 聊天');
       const bodyText = await page.locator('main').innerText();
       assert(!bodyText.includes('未检测到本地语音设备服务'), '已连接设备服务（非离线引导页）');
@@ -356,7 +358,13 @@ async function openLiveWithMock(browser, mock, extraInit = {}) {
     assert(mainText.includes('654321'), '本地服务离线时展示云端配对码 654321');
     assert(mainText.includes('在 xiaozhi.me 输入这个 6 位配对码'), '仍展示配对引导卡片');
     assert(mainText.includes('配对码已从云端同步'), '标注配对码来自云端');
-    assert(mainText.includes('语音对话暂时不可用'), '离线提示不再出现「未检测到本地语音设备服务」字样');
+    assert(mainText.includes('语音服务未连接'), '离线时提示「语音服务未连接」（紧凑说明卡片）');
+    assert(!mainText.includes('语音对话暂时不可用'), '离线时不再出现大号「语音对话暂时不可用」卡片');
+    const placeholders = await page.locator('main input').evaluateAll((els) => els.map((e) => e.getAttribute('placeholder') || ''));
+    assert(!placeholders.some((t) => /地址|API|8767|http/i.test(t)), '页面上没有任何本地地址 / API Key 输入框，实际=' + JSON.stringify(placeholders));
+    const pairBox = await page.locator('[data-testid="live-pair-code"]').boundingBox();
+    const hintBox = await page.getByText('语音对话需要电脑上的语音服务在运行').boundingBox();
+    assert(!!pairBox && !!hintBox && pairBox.y < hintBox.y, '6 位配对码卡片排在离线说明之前（页面第一眼就是配对码）');
     assert(!mainText.includes('本地设备服务地址') && !mainText.includes('API Key'), '离线页也没有任何地址/API Key 配置');
     const recheck = page.getByRole('button', { name: '我已配对，重新检测' });
     assert(await recheck.isDisabled(), '离线时重新检测按钮禁用（服务未运行）');

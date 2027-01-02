@@ -150,7 +150,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   onJumpToMessage,
   onRemoveMember,
   realtimeOk,
-  appVersion = '1.7.0',
+  appVersion = '1.7.1',
 }) => {
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);

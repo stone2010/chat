@@ -95,7 +95,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
   const [connected, setConnected] = useState(false);
   const [paired, setPaired] = useState<boolean | null>(null);
   const [code, setCode] = useState('');
-  const [status, setStatus] = useState('正在连接本地语音设备…');
+  const [status, setStatus] = useState('正在连接语音服务…');
   const [face, setFace] = useState<FaceKey>('idle');
   const [rec, setRec] = useState(false);
   const [broadcast, setBroadcast] = useState(false);
@@ -173,7 +173,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
     setOnline(null);
     setConnected(false);
     setRec(false);
-    setStatus('正在连接本地语音设备…');
+    setStatus('正在连接语音服务…');
 
     const tick = async () => {
       if (stopped) return;
@@ -291,7 +291,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
       setReplyDraft(dr);
       setStatus(dr ? `默认回复人已设为「${dr}」` : '已清除默认回复人');
     } catch {
-      setStatus('保存默认回复人失败，请确认本地设备服务仍在运行');
+      setStatus('保存默认回复人失败，请确认语音服务仍在运行');
     } finally {
       setReplySaving(false);
     }
@@ -305,7 +305,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
       await post(next ? '/call/start' : '/call/end');
       setRec(next);
     } catch {
-      setStatus('操作失败，请确认本地设备服务仍在运行');
+      setStatus('操作失败，请确认语音服务仍在运行');
     } finally {
       setCallBusy(false);
     }
@@ -319,7 +319,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
       const r = await post(next ? '/broadcast/on' : '/broadcast/off');
       setBroadcast(typeof r?.on === 'boolean' ? r.on : next);
     } catch {
-      setStatus('切换自动朗读失败，请确认本地设备服务仍在运行');
+      setStatus('切换自动朗读失败，请确认语音服务仍在运行');
     } finally {
       setBroadcastBusy(false);
     }
@@ -331,7 +331,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
       await post('/pair/check');
       setStatus('已请求重新检测配对，请在 xiaozhi.me 确认已输入配对码…');
     } catch {
-      setStatus('重新检测失败，请确认本地设备服务仍在运行');
+      setStatus('重新检测失败，请确认语音服务仍在运行');
     } finally {
       setPairBusy(null);
     }
@@ -345,7 +345,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
       setCode('');
       setStatus('正在生成新的配对码…');
     } catch {
-      setStatus('重置配对码失败，请确认本地设备服务仍在运行');
+      setStatus('重置配对码失败，请确认语音服务仍在运行');
     } finally {
       setPairBusy(null);
     }
@@ -372,7 +372,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
     online === null
       ? '连接中…'
       : online === false
-        ? '本地服务未连接'
+        ? '语音服务未连接'
         : needsPairing
           ? '等待配对'
           : connected
@@ -421,34 +421,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
           {online === null && (
             <div className="flex flex-col items-center gap-3 py-16 text-center">
               <span className="h-8 w-8 animate-spin rounded-full border-[3px] border-md-sel border-t-md-primary" />
-              <p className="text-[13px] text-md-secondary">正在连接本地语音设备…</p>
-            </div>
-          )}
-
-          {online === false && (
-            <div className="w-full rounded-3xl border border-dw-border bg-md-surface p-6 text-center shadow-sm">
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-md-container text-md-tertiary">
-                <Icon name="mic" size={24} />
-              </div>
-              <h2 className="mt-4 text-[16px] font-semibold text-md-on-surface">语音对话暂时不可用</h2>
-              <p className="mt-2 text-[13px] leading-relaxed text-md-secondary">
-                说话、朗读需要在这台电脑上运行虚拟设备服务：
-              </p>
-              <pre className="mt-3 overflow-x-auto rounded-xl bg-md-container px-4 py-3 text-left font-mono text-[12px] text-md-on-surface">
-                python 赛博太白-虚拟设备.py
-              </pre>
-              <p className="mt-2 text-[12px] leading-relaxed text-md-tertiary">
-                启动后本页面会自动连接。{showPairing ? '配对不受影响，可先用上面的 6 位配对码完成绑定。' : ''}
-              </p>
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setRetryNonce((n) => n + 1)}
-                  className="h-10 rounded-full bg-brand-500 px-5 text-[13px] font-medium text-white transition hover:bg-brand-600"
-                >
-                  重新连接
-                </button>
-              </div>
+              <p className="text-[13px] text-md-secondary">正在连接语音服务…</p>
             </div>
           )}
 
@@ -477,7 +450,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                   </div>
                   {online === false && !!cloudCode && !code && (
                     <div className="mt-2 text-center text-[11px] text-amber-700/80 dark:text-amber-300/80">
-                      配对码已从云端同步 · 语音对话需在运行设备服务的电脑上进行
+                      配对码已从云端同步
                     </div>
                   )}
                   <a
@@ -514,6 +487,27 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                   </div>
                 </div>
               )}
+
+          {online === false && (
+            <div className="w-full rounded-2xl border border-dw-border bg-md-surface px-4 py-3 text-left shadow-sm">
+              <div className="flex items-center gap-2 text-[12.5px] font-medium text-md-on-surface">
+                <Icon name="mic" size={15} className="text-md-tertiary" />
+                语音服务未连接
+              </div>
+              <p className="mt-1 text-[11.5px] leading-relaxed text-md-secondary">
+                语音对话需要电脑上的语音服务在运行：装好并启动一次后会开机自动待命（不占麦克风、不连云），打开本页即自动唤醒；也可以手动运行 <code className="font-mono">python 赛博太白-虚拟设备.py</code>。
+              </p>
+              <div className="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRetryNonce((n) => n + 1)}
+                  className="h-8 rounded-full bg-brand-500 px-4 text-[12px] font-medium text-white transition hover:bg-brand-600"
+                >
+                  重新连接
+                </button>
+              </div>
+            </div>
+          )}
 
               {online === true && (
                 <>
