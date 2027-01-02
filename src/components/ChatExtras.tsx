@@ -5,6 +5,7 @@ import { Avatar } from './Avatar';
 import { Icon, type IconName } from './Icon';
 import { formatListTime } from './ChatViews';
 import { GithubCard, GitHubMark } from './GithubCard';
+import { transcribeViaDevice } from '../lib/voice';
 
 export const EMOJI_LIST = [
   '😀', '😄', '😊', '🥰', '😍', '🤩', '😂', '🤣', '😅', '😭', '🥹', '😢', '😡', '🤬', '😱', '😳',
@@ -358,16 +359,22 @@ export const ProfileCardModal: React.FC<{
       <div className="mt-5 space-y-2.5">
         {!isSelf && (
           <>
-            <button
-              onClick={() => {
-                onClose();
-                onOpenDirect(user.id);
-              }}
-              className="flex h-11 w-full items-center justify-center gap-2 rounded-full bg-md-primary-bg text-[14px] font-medium text-md-on-primary hover:opacity-90"
-            >
-              <Icon name="chat_bubble" size={18} filled />
-              发消息
-            </button>
+            {isFriend ? (
+              <button
+                onClick={() => {
+                  onClose();
+                  onOpenDirect(user.id);
+                }}
+                className="flex h-11 w-full items-center justify-center gap-2 rounded-full bg-md-primary-bg text-[14px] font-medium text-md-on-primary hover:opacity-90"
+              >
+                <Icon name="chat_bubble" size={18} filled />
+                发消息
+              </button>
+            ) : (
+              <div className="rounded-2xl bg-md-container px-4 py-2.5 text-center text-[12px] leading-relaxed text-md-secondary">
+                你们还不是好友，加为好友并等待对方同意后才能互发消息
+              </div>
+            )}
 
             {!isFriend && !incomingReqId && (
               <div className="space-y-2">
@@ -891,14 +898,88 @@ export const ReactionPills: React.FC<{
   );
 };
 
+const AudioBubble: React.FC<{
+  msg: MessageItem;
+  mine: boolean;
+  desktop?: boolean;
+  onSaveTranscript?: (msgId: string, text: string) => Promise<void>;
+}> = ({ msg, mine, desktop, onSaveTranscript }) => {
+  const [text, setText] = useState(msg.content || '');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    setText(msg.content || '');
+    setErr('');
+  }, [msg.content, msg.id]);
+  const doTranscribe = async () => {
+    if (busy || !msg.attachment_url) return;
+    setBusy(true);
+    setErr('');
+    try {
+      const t = await transcribeViaDevice(msg.attachment_url);
+      if (!t) throw new Error('empty');
+      setText(t);
+      try {
+        await onSaveTranscript?.(msg.id, t);
+      } catch {
+        // 保存失败时本地仍展示文字
+      }
+    } catch {
+      setErr('转文字失败：需要电脑上的语音服务在运行，或请发送方重录带文字的语音');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div
+      className={`flex min-w-[200px] max-w-[280px] flex-col gap-1.5 ${
+        desktop ? 'rounded-2xl px-3 py-2' : 'rounded-2xl px-3 py-2'
+      } ${mine ? 'bg-md-bubble-mine text-md-bubble-mine-text' : 'bg-md-bubble-other text-md-on-surface'}`}
+    >
+      <div className="flex items-center gap-2">
+        <Icon name="graphic_eq" size={18} className="shrink-0 opacity-80" />
+        <audio
+          controls
+          preload="metadata"
+          src={msg.attachment_url || undefined}
+          className="h-9 min-w-0 flex-1"
+          style={{ maxWidth: 230 }}
+        />
+      </div>
+      {text ? (
+        <div className="whitespace-pre-wrap break-words text-[12.5px] leading-relaxed opacity-90">{text}</div>
+      ) : (
+        <button
+          type="button"
+          onClick={doTranscribe}
+          disabled={busy}
+          className="self-start text-[11.5px] font-medium underline decoration-dotted underline-offset-2 opacity-80 hover:opacity-100 disabled:opacity-50"
+        >
+          {busy ? '正在转文字…' : '转文字'}
+        </button>
+      )}
+      {err && <div className="text-[11px] leading-snug opacity-80">{err}</div>}
+    </div>
+  );
+};
+
 export const MessageBody: React.FC<{
   msg: MessageItem;
   mine: boolean;
   onOpenImage: (url: string, name?: string) => void;
   onJumpTo: (id: string) => void;
   desktop?: boolean;
-}> = ({ msg, mine, onOpenImage, onJumpTo, desktop }) => {
+  onSaveTranscript?: (msgId: string, text: string) => Promise<void>;
+}> = ({ msg, mine, onOpenImage, onJumpTo, desktop, onSaveTranscript }) => {
   if (msg.recalled) return null;
+  if (msg.msg_type === 'audio' && msg.attachment_url) {
+    return (
+      <div>
+        {msg.reply_to && <ReplyQuoteBlock reply={msg.reply_to} mine={mine} onJump={onJumpTo} />}
+        <AudioBubble msg={msg} mine={mine} desktop={desktop} onSaveTranscript={onSaveTranscript} />
+      </div>
+    );
+  }
   if (msg.msg_type === 'image' && msg.attachment_url) {
     return (
       <div>
@@ -1015,7 +1096,6 @@ export const GroupDetailPanel: React.FC<{
   desktop,
 }) => {
   const isOwner = conv.ownerId === myId;
-  const isLobby = conv.id === '10000000-0000-0000-0000-000000000001' || conv.id === 'demo-lobby';
 
   const sorted = [...members].sort((a, b) => {
     if (a.id === conv.ownerId) return -1;
@@ -1029,7 +1109,7 @@ export const GroupDetailPanel: React.FC<{
       <div className={desktop ? "px-1 py-2" : "rounded-2xl bg-md-container p-4"}>
         <div className="flex items-center justify-between">
           <span className="text-[12px] font-medium text-md-secondary">群聊名称</span>
-          {isOwner && !isLobby && (
+          {isOwner && (
             <button onClick={onEditName} className="flex items-center gap-1 text-[12px] font-medium text-md-primary hover:underline">
               <Icon name="edit" size={14} /> 修改
             </button>
@@ -1044,14 +1124,14 @@ export const GroupDetailPanel: React.FC<{
           <span className="flex items-center gap-1.5 text-[12px] font-medium text-md-secondary">
             <Icon name="campaign" size={16} className="text-md-primary" /> 群公告
           </span>
-          {isOwner && !isLobby && (
+          {isOwner && (
             <button onClick={onEditAnnouncement} className="text-[12px] font-medium text-md-primary hover:underline">
               {conv.announcement ? '编辑' : '发布'}
             </button>
           )}
         </div>
         <p className="mt-1.5 text-[13px] leading-relaxed whitespace-pre-wrap text-md-on-surface">
-          {conv.announcement || (isLobby ? '欢迎来到公共大厅，请友好交流。' : '暂无群公告')}
+          {conv.announcement || '暂无群公告'}
         </p>
       </div>
 
@@ -1059,11 +1139,9 @@ export const GroupDetailPanel: React.FC<{
       <div className="mt-4">
         <div className="flex items-center justify-between px-1 pb-2">
           <span className="text-[13px] font-medium text-md-on-surface">成员 ({members.length})</span>
-          {!isLobby && (
-            <button onClick={onInvite} className="flex h-7 items-center gap-1 rounded-full bg-md-sel px-2.5 text-[11px] font-medium text-md-on-sel hover:opacity-90">
-              <Icon name="person_add" size={14} /> 邀请
-            </button>
-          )}
+          <button onClick={onInvite} className="flex h-7 items-center gap-1 rounded-full bg-md-sel px-2.5 text-[11px] font-medium text-md-on-sel hover:opacity-90">
+            <Icon name="person_add" size={14} /> 邀请
+          </button>
         </div>
         <div className="space-y-0.5">
           {sorted.map((m) => {
@@ -1090,7 +1168,7 @@ export const GroupDetailPanel: React.FC<{
                     </div>
                   </div>
                 </button>
-                {isOwner && !isLobby && !meRow && m.id !== conv.ownerId && onRemoveMember && (
+                {isOwner && !meRow && m.id !== conv.ownerId && onRemoveMember && (
                   <button
                     onClick={() => onRemoveMember(m.id)}
                     title="移出群聊"
@@ -1117,15 +1195,13 @@ export const GroupDetailPanel: React.FC<{
       </div>
 
       {/* 退群/解散 */}
-      {!isLobby && (
-        <button
-          onClick={onLeave}
-          className={desktop ? "mt-4 flex h-9 w-full items-center justify-center gap-1.5 rounded-md border border-md-outline text-[13px] font-medium text-md-error transition hover:bg-md-error-container/30" : "mt-5 flex h-11 w-full items-center justify-center gap-2 rounded-full border border-md-error/30 text-[14px] font-medium text-md-error transition hover:bg-md-error-container/30"}
-        >
-          <Icon name={isOwner ? 'delete' : 'logout'} size={18} />
-          {isOwner ? '解散群聊' : '退出群聊'}
-        </button>
-      )}
+      <button
+        onClick={onLeave}
+        className={desktop ? "mt-4 flex h-9 w-full items-center justify-center gap-1.5 rounded-md border border-md-outline text-[13px] font-medium text-md-error transition hover:bg-md-error-container/30" : "mt-5 flex h-11 w-full items-center justify-center gap-2 rounded-full border border-md-error/30 text-[14px] font-medium text-md-error transition hover:bg-md-error-container/30"}
+      >
+        <Icon name={isOwner ? 'delete' : 'logout'} size={18} />
+        {isOwner ? '解散群聊' : '退出群聊'}
+      </button>
     </div>
   );
 };

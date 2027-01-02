@@ -8,6 +8,7 @@ import { ProfilePane, formatDayLabel, formatListTime, type TabKey, type ThemeMod
 import { ContactsSyncModal } from './CommunityModals';
 import { LiveChat } from './LiveChat';
 import { isNativeAndroid } from '../lib/keepAlive';
+import { useVoiceRecorder } from '../lib/voice';
 import {
   EMOJI_LIST,
   GroupDetailPanel,
@@ -40,11 +41,13 @@ interface DesktopWebProps {
   onReplayOnboarding: () => void;
   onChangeTheme: (t: ThemeMode) => void;
   onChangePassword?: () => void;
-  onRetryLobby: () => void;
+  onSearchUsers?: (query: string) => Promise<UserProfile[]>;
+  onUpdateUsername?: () => void;
 
   // 共享消息交互
   onSend: (content: string, replyToId?: string | null) => Promise<void>;
-  onSendFile?: (file: File, kind: 'image' | 'file', replyToId?: string | null) => Promise<void>;
+  onSendFile?: (file: File, kind: 'image' | 'file' | 'audio', replyToId?: string | null, transcript?: string) => Promise<void>;
+  onSaveTranscript?: (msgId: string, text: string) => Promise<void>;
   onRecall: (messageId: string) => Promise<void>;
   onToggleReaction: (messageId: string, emoji: string) => Promise<void>;
   onCopyText: (text: string) => void;
@@ -116,9 +119,11 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   onReplayOnboarding,
   onChangeTheme,
   onChangePassword,
-  onRetryLobby,
+  onSearchUsers,
+  onUpdateUsername,
   onSend,
   onSendFile,
+  onSaveTranscript,
   onRecall,
   onToggleReaction,
   onCopyText,
@@ -145,15 +150,16 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   onJumpToMessage,
   onRemoveMember,
   realtimeOk,
-  appVersion = '1.6.3',
+  appVersion = '1.7.0',
 }) => {
-  const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [chatQuery, setChatQuery] = useState('');
   const [contactsSyncOpen, setContactsSyncOpen] = useState(false);
   const [contactQuery, setContactQuery] = useState('');
+  const [foundUsers, setFoundUsers] = useState<UserProfile[]>([]);
   const [globalQuery, setGlobalQuery] = useState('');
+  const [globalFound, setGlobalFound] = useState<UserProfile[]>([]);
   const [globalOpen, setGlobalOpen] = useState(false);
   const [msgSearchResults, setMsgSearchResults] = useState<MessageItem[]>([]);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
@@ -170,6 +176,15 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   const [newMsgHint, setNewMsgHint] = useState(false);
   const [replyTarget, setReplyTarget] = useState<MessageItem | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; msg: MessageItem } | null>(null);
+
+  const recorder = useVoiceRecorder({
+    onToast,
+    onDone: async (res) => {
+      if (!onSendFile) return;
+      await onSendFile(res.file, 'audio', replyTarget?.id || null, res.transcript);
+      setReplyTarget(null);
+    },
+  });
 
   const globalInputRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -273,8 +288,6 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
     }
   };
 
-  const visibleConvs = conversations.filter((c) => filter === 'all' || c.unreadCount > 0);
-
   // 全局搜索
   const gq = globalQuery.trim().toLowerCase();
   const globalResults = useMemo(() => {
@@ -292,6 +305,51 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
         .slice(0, 6),
     };
   }, [gq, conversations, profiles, myId]);
+
+  // 服务端搜索用户（新朋友）：通讯录搜索 + 全局搜索共用
+  useEffect(() => {
+    const q = contactQuery.trim();
+    if (!q || !onSearchUsers) {
+      setFoundUsers([]);
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      onSearchUsers(q)
+        .then((list) => {
+          if (!cancelled) setFoundUsers(list.filter((p) => p.id !== myId));
+        })
+        .catch(() => {
+          if (!cancelled) setFoundUsers([]);
+        });
+    }, 280);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [contactQuery, onSearchUsers, myId]);
+
+  useEffect(() => {
+    const q = globalQuery.trim();
+    if (!q || !onSearchUsers) {
+      setGlobalFound([]);
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      onSearchUsers(q)
+        .then((list) => {
+          if (!cancelled) setGlobalFound(list.filter((p) => p.id !== myId));
+        })
+        .catch(() => {
+          if (!cancelled) setGlobalFound([]);
+        });
+    }, 280);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [globalQuery, onSearchUsers, myId]);
 
   useEffect(() => {
     if (!gq) {
@@ -358,8 +416,13 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
     ? messages.filter((m) => !m.recalled && m.content.toLowerCase().includes(chatQuery.trim().toLowerCase()))
     : messages;
 
+  const mergedGlobalUsers = useMemo(() => {
+    const seen = new Set(globalResults.users.map((u) => u.id));
+    return [...globalResults.users, ...globalFound.filter((u) => !seen.has(u.id))].slice(0, 8);
+  }, [globalResults.users, globalFound]);
+
   const hasSearchResults =
-    globalResults.convs.length > 0 || globalResults.users.length > 0 || msgSearchResults.length > 0;
+    globalResults.convs.length > 0 || mergedGlobalUsers.length > 0 || msgSearchResults.length > 0;
 
   // ---------------- 第 2 栏：会话行 ----------------
   const renderConvRow = (c: ConversationItem) => {
@@ -453,17 +516,29 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   const renderContactsList = () => {
     const q = contactQuery.trim().toLowerCase();
     const others = profiles.filter((p) => p.id !== myId);
-    const match = others.filter(
+    const seen = new Set(others.map((p) => p.id));
+    const extraFound = foundUsers.filter((p) => !seen.has(p.id));
+    const all = [...others, ...extraFound];
+    const match = all.filter(
       (p) => !q || (p.remark || '').toLowerCase().includes(q) || p.username.toLowerCase().includes(q) || (p.bio || '').toLowerCase().includes(q),
     );
     const friends = match.filter((p) => friendSet.has(p.id));
     const nonFriends = match.filter((p) => !friendSet.has(p.id));
+    const addFriend = async (p: UserProfile) => {
+      try {
+        await backend.sendFriendRequest(p.id, `我是${myProfile.username}`);
+        onToast('好友申请已发送');
+      } catch (e: any) {
+        onToast(e?.message || '发送好友申请失败');
+      }
+    };
 
     const renderRow = (p: UserProfile) => {
       const online = onlineIds.has(p.id);
+      const isFriend = friendSet.has(p.id);
       return (
         <div key={p.id} className="flex items-center rounded-md px-2 py-1.5 transition hover:bg-md-container">
-          <button onClick={() => onOpenDirect(p.id)} className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
+          <button onClick={() => (isFriend ? onOpenDirect(p.id) : onOpenUserProfile(p))} className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
             <Avatar name={p.username} url={p.avatar_url} size={34} online={online} />
             <div className="min-w-0 flex-1">
               <div className="truncate text-[13.5px] font-medium text-md-on-surface">{profileLabel(p)}</div>
@@ -472,6 +547,15 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
               </div>
             </div>
           </button>
+          {!isFriend && (
+            <button
+              onClick={() => addFriend(p)}
+              title="加为好友"
+              className="mr-0.5 h-7 shrink-0 rounded-full bg-md-sel px-2.5 text-[11.5px] font-medium text-md-on-sel transition hover:opacity-90"
+            >
+              加好友
+            </button>
+          )}
           <button
             onClick={() => onOpenUserProfile(p)}
             title="资料与备注"
@@ -492,7 +576,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
             <input
               value={contactQuery}
               onChange={(e) => setContactQuery(e.target.value)}
-              placeholder="搜索昵称或备注"
+              placeholder="搜索昵称 / 个性签名，添加新朋友"
               className="w-full bg-transparent text-[12.5px] text-md-on-surface outline-none placeholder:text-md-tertiary"
             />
           </div>
@@ -535,7 +619,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
           {nonFriends.map(renderRow)}
           {match.length === 0 && (
             <div className="px-4 pt-10 text-center text-[12px] leading-relaxed text-md-tertiary">
-              {q ? '没有找到匹配的联系人' : '暂无联系人，可通过全局搜索或邀请链接添加好友'}
+              {q ? '没有找到匹配的用户，换个关键词试试（可搜索昵称或个性签名）' : '暂无联系人，可通过全局搜索或邀请链接添加好友'}
             </div>
           )}
         </div>
@@ -605,7 +689,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                 value={globalQuery}
                 onChange={(e) => { setGlobalQuery(e.target.value); setGlobalOpen(true); }}
                 onFocus={() => setGlobalOpen(true)}
-                placeholder="搜索会话、联系人或聊天记录…"
+                placeholder="搜索会话、好友昵称，添加新朋友…"
                 className="w-full bg-transparent text-[12.5px] text-md-on-surface outline-none placeholder:text-md-tertiary"
               />
               {globalQuery ? (
@@ -638,16 +722,27 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                           ))}
                         </div>
                       )}
-                      {globalResults.users.length > 0 && (
+                      {mergedGlobalUsers.length > 0 && (
                         <div className="mb-1">
-                          <div className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-md-tertiary">联系人</div>
-                          {globalResults.users.map((u) => (
-                            <button key={u.id} onClick={() => { setGlobalOpen(false); setGlobalQuery(''); onOpenDirect(u.id); }}
+                          <div className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-md-tertiary">用户 / 联系人</div>
+                          {mergedGlobalUsers.map((u) => (
+                            <button key={u.id} onClick={() => {
+                              setGlobalOpen(false); setGlobalQuery('');
+                              if (friendSet.has(u.id)) onOpenDirect(u.id);
+                              else onOpenUserProfile(u);
+                            }}
                               className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-md-container">
                               <Avatar name={u.username} url={u.avatar_url} size={30} online={onlineIds.has(u.id)} />
                               <div className="min-w-0 flex-1">
-                                <div className="truncate text-[13px] font-medium text-md-on-surface">{profileLabel(u)}</div>
-                                {u.remark && <div className="text-[11px] text-md-tertiary">昵称：{u.username}</div>}
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-[13px] font-medium text-md-on-surface">{profileLabel(u)}</span>
+                                  {friendSet.has(u.id) ? (
+                                    <span className="shrink-0 rounded bg-md-sel px-1 py-0.5 text-[9.5px] font-medium text-md-on-sel">好友</span>
+                                  ) : (
+                                    <span className="shrink-0 rounded bg-md-container px-1 py-0.5 text-[9.5px] font-medium text-md-tertiary">加好友</span>
+                                  )}
+                                </div>
+                                {u.bio && <div className="truncate text-[11px] text-md-tertiary">{u.bio}</div>}
                               </div>
                             </button>
                           ))}
@@ -729,31 +824,15 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
 
         {/* 会话 / 联系人列表 */}
         {sideTab === 'chats' ? (
-          <>
-            <div className="flex h-9 shrink-0 items-center gap-5 border-b border-dw-border px-4">
-              {(['all', 'unread'] as const).map((f) => (
-                <button
-                  key={f}
-                  onClick={() => setFilter(f)}
-                  className={`relative flex h-9 items-center text-[12.5px] transition ${
-                    filter === f ? 'font-medium text-brand-500' : 'text-md-tertiary hover:text-md-on-surface'
-                  }`}
-                >
-                  {f === 'all' ? '全部' : '未读'}
-                  {filter === f && <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-brand-500" />}
-                </button>
-              ))}
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
-              {visibleConvs.length === 0 ? (
-                <div className="px-4 py-12 text-center text-[12px] text-md-tertiary">
-                  {filter === 'unread' ? '暂无未读会话' : '还没有会话，点右上角 + 发起聊天'}
-                </div>
-              ) : (
-                visibleConvs.map(renderConvRow)
-              )}
-            </div>
-          </>
+          <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
+            {conversations.length === 0 ? (
+              <div className="px-4 py-12 text-center text-[12px] leading-relaxed text-md-tertiary">
+                还没有会话，点右上角 + 搜索好友发起私聊或创建群聊
+              </div>
+            ) : (
+              conversations.map(renderConvRow)
+            )}
+          </div>
         ) : (
           renderContactsList()
         )}
@@ -797,6 +876,12 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                     className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] text-md-on-surface transition hover:bg-md-container">
                     <Icon name="settings" size={17} className="text-md-secondary" />账号与设置
                   </button>
+                  {onUpdateUsername && (
+                    <button onClick={() => { setUserMenuOpen(false); onUpdateUsername(); }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] text-md-on-surface transition hover:bg-md-container">
+                      <Icon name="edit" size={17} className="text-md-secondary" />修改用户名
+                    </button>
+                  )}
                   {!isDemo && onChangePassword && (
                     <button onClick={() => { setUserMenuOpen(false); onChangePassword(); }}
                       className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] text-md-on-surface transition hover:bg-md-container">
@@ -870,11 +955,17 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
               </div>
               <p className="landing-serif mt-5 text-[18px] italic tracking-tight text-brand-500">Less noise. More connection.</p>
               <h1 className="mt-1 text-[26px] font-semibold tracking-[-0.03em] text-[#1F1F1F]">聊得简单，也聊得高级。</h1>
-              <p className="mt-2.5 text-[13px] leading-relaxed text-[#5F6368]">选择一个会话开始聊天 · 按 Ctrl + K 可搜索联系人或聊天记录</p>
-              <button onClick={onRetryLobby}
-                className="mt-6 h-11 rounded-full bg-brand-500 px-6 text-[14px] font-medium text-white shadow-[0_10px_24px_-10px_rgba(77,107,254,0.55)] transition hover:bg-brand-600">
-                进入公共大厅
-              </button>
+              <p className="mt-2.5 text-[13px] leading-relaxed text-[#5F6368]">选择一个会话开始聊天 · 按 Ctrl + K 可搜索好友昵称添加新朋友</p>
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+                <button onClick={() => onChangeTab('contacts')}
+                  className="h-11 rounded-full bg-brand-500 px-6 text-[14px] font-medium text-white shadow-[0_10px_24px_-10px_rgba(77,107,254,0.55)] transition hover:bg-brand-600">
+                  找好友 / 加好友
+                </button>
+                <button onClick={() => onOpenGroupPicker('create')}
+                  className="h-11 rounded-full border border-[#1F1F1F]/15 bg-white/70 px-6 text-[14px] font-medium text-[#1F1F1F] transition hover:bg-white">
+                  创建群聊
+                </button>
+              </div>
             </div>
           </div>
         ) : (
@@ -1032,7 +1123,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                                     setMenu({ x: e.clientX, y: e.clientY, msg: m });
                                   }}
                                 >
-                                  <MessageBody msg={m} mine={mine} desktop onOpenImage={onOpenImage} onJumpTo={(id) => onJumpToMessage(id)} />
+                                  <MessageBody msg={m} mine={mine} desktop onOpenImage={onOpenImage} onSaveTranscript={onSaveTranscript} onJumpTo={(id) => onJumpToMessage(id)} />
                                 </div>
                                 <button
                                   onClick={(e) => {
@@ -1086,6 +1177,21 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                   </div>
                 )}
 
+                {recorder.recording && (
+                  <div className="mb-2 flex items-center gap-2 rounded-xl bg-rose-500/10 px-3 py-1.5 text-[12px] text-rose-600 dark:text-rose-300">
+                    <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+                    <span className="shrink-0 font-medium">
+                      正在录音 {String(Math.floor(recorder.seconds / 60)).padStart(2, '0')}:{String(recorder.seconds % 60).padStart(2, '0')}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-md-secondary">
+                      {recorder.liveText ? `识别：${recorder.liveText}` : '说话中…（再点麦克风结束并发送）'}
+                    </span>
+                    <button type="button" onClick={recorder.cancel} className="shrink-0 text-[12px] text-md-secondary hover:text-md-on-surface">
+                      取消
+                    </button>
+                  </div>
+                )}
+
                 <input ref={imageInputRef} type="file" accept="image/*" className="hidden" onChange={(e) => handleFilePicked(e, 'image')} />
                 <input ref={fileInputRef} type="file" className="hidden" onChange={(e) => handleFilePicked(e, 'file')} />
 
@@ -1128,6 +1234,15 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                     title="发送文件" aria-label="发送文件"
                     className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-md-tertiary transition hover:bg-md-container hover:text-md-on-surface disabled:opacity-40">
                     <Icon name="attach_file" size={19} />
+                  </button>
+                  <button type="button" onClick={() => (recorder.recording ? recorder.stop() : recorder.start())}
+                    disabled={!onSendFile || uploading || recorder.busy}
+                    title={recorder.recording ? '停止并发送语音' : '发送语音消息'} aria-label={recorder.recording ? '停止录音并发送' : '发送语音'}
+                    data-testid="desktop-voice-btn"
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition disabled:opacity-40 ${
+                      recorder.recording ? 'bg-rose-500 text-white' : 'text-md-tertiary hover:bg-md-container hover:text-md-on-surface'
+                    }`}>
+                    <Icon name={recorder.recording ? 'stop_circle' : 'mic'} size={19} />
                   </button>
                   <textarea
                     ref={inputRef}

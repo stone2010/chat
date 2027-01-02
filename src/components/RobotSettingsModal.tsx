@@ -157,12 +157,12 @@ export const RobotSettingsModal: React.FC<Props> = ({ open, onClose, backend, on
                   POST {REST_BRIDGE}<br />
                   apikey: &lt;anon key&gt; · body: {'{'} &quot;p_token&quot;: &quot;&lt;Token&gt;&quot;, &quot;p_action&quot;: &quot;send&quot;, &quot;p_args&quot;: {'{'} &quot;text&quot;: &quot;我到家了&quot; {'}'} {'}'}
                 </code>
-                <div>p_action 支持 status / conversations / messages / send</div>
+                <div>p_action 支持 status / conversations / messages / send / mark_read / recall / set_transcript</div>
               </div>
               <ol className="list-decimal space-y-1 pl-4 text-[11.5px] text-md-secondary">
                 <li>登录 xiaozhi.me → 设备 → 角色配置 / MCP 设置 → 添加自定义 MCP 服务</li>
                 <li>填入上面的接入点 URL，Authorization 填 <code className="font-mono">Bearer &lt;Token&gt;</code></li>
-                <li>对机器人说「发消息到公共大厅：……」或「读一下最近的消息」即可</li>
+                <li>对机器人说「给 Stone 发消息说我到家了」「读一下最近的消息」「帮我回复一下…」即可（可在 Live 页设置默认回复人）</li>
               </ol>
             </div>
           )}

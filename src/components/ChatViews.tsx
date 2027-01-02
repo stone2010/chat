@@ -9,6 +9,7 @@ import { ContactsSyncModal, GithubFriendsModal } from './CommunityModals';
 import { RobotSettingsModal } from './RobotSettingsModal';
 import { Icon, type IconName } from './Icon';
 import { isNativeAndroid } from '../lib/keepAlive';
+import { useVoiceRecorder } from '../lib/voice';
 import {
   EMOJI_LIST,
   MessageBody,
@@ -87,7 +88,6 @@ export const ConversationsPane: React.FC<ConversationsPaneProps> = ({
   onCreateGroup,
 }) => {
   const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<'all' | 'unread' | 'direct'>('all');
   const [plusOpen, setPlusOpen] = useState(false);
   const pressTimerRef = useRef<number | undefined>(undefined);
   const longPressRef = useRef(false);
@@ -97,8 +97,6 @@ export const ConversationsPane: React.FC<ConversationsPaneProps> = ({
   useEffect(() => () => window.clearTimeout(pressTimerRef.current), []);
 
   const filtered = conversations.filter((c) => {
-    if (filter === 'unread' && c.unreadCount === 0) return false;
-    if (filter === 'direct' && c.type !== 'direct') return false;
     if (!q) return true;
     return c.name.toLowerCase().includes(q) || (c.lastMessage?.content || '').toLowerCase().includes(q);
   });
@@ -178,38 +176,13 @@ export const ConversationsPane: React.FC<ConversationsPaneProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 px-3.5 pb-2.5">
-          {(
-            [
-              { key: 'all', label: '全部' },
-              { key: 'unread', label: '未读' },
-              { key: 'direct', label: '私信' },
-            ] as const
-          ).map((chip) => {
-            const active = filter === chip.key;
-            return (
-              <button
-                key={chip.key}
-                onClick={() => setFilter(chip.key)}
-                className={`flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium transition ${
-                  active
-                    ? 'bg-md-sel text-md-on-sel'
-                    : 'border border-md-outline text-md-secondary hover:bg-md-container'
-                }`}
-              >
-                {active && <Icon name="check" size={15} />}
-                {chip.label}
-              </button>
-            );
-          })}
-        </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3">
         {filtered.length === 0 ? (
           <div className="flex flex-col items-center pt-20 text-center">
             <Icon name="mark_chat_unread" size={32} className="text-md-tertiary" />
-            <p className="mt-3 text-[14px] text-md-secondary">{query ? '没有找到匹配的聊天' : filter === 'unread' ? '没有未读消息' : '暂无会话'}</p>
+            <p className="mt-3 text-[14px] text-md-secondary">{query ? '没有找到匹配的聊天' : '暂无会话，去通讯录找好友聊聊吧'}</p>
           </div>
         ) : (
           <div className="space-y-0.5">
@@ -320,6 +293,7 @@ interface ContactsPaneProps {
   onOpenFriendRequests?: () => void;
   onOpenUserProfile?: (p: UserProfile) => void;
   onAddFriend?: (peerId: string) => void;
+  onSearchUsers?: (query: string) => Promise<UserProfile[]>;
   isDesktop?: boolean;
   backend?: ChatBackend;
   myEmail?: string | null;
@@ -336,12 +310,14 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({
   onOpenFriendRequests,
   onOpenUserProfile,
   onAddFriend,
+  onSearchUsers,
   backend,
   myEmail,
 }) => {
   const [query, setQuery] = useState('');
   const [syncOpen, setSyncOpen] = useState(false);
   const [robotOpen, setRobotOpen] = useState(false);
+  const [foundUsers, setFoundUsers] = useState<UserProfile[]>([]);
   const others = profiles.filter((p) => p.id !== myId);
   const qq = query.trim().toLowerCase();
   const filtered = others.filter(
@@ -354,13 +330,38 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({
   const friendsList = filtered.filter((p) => friendSet.has(p.id)).sort((a, b) => profileLabel(a).localeCompare(profileLabel(b), 'zh-CN'));
   const otherList = filtered.filter((p) => !friendSet.has(p.id));
 
+  useEffect(() => {
+    const q = query.trim();
+    if (!q || !onSearchUsers) {
+      setFoundUsers([]);
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      onSearchUsers(q)
+        .then((list) => {
+          if (!cancelled) setFoundUsers(list.filter((p) => p.id !== myId));
+        })
+        .catch(() => {
+          if (!cancelled) setFoundUsers([]);
+        });
+    }, 280);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [query, onSearchUsers, myId]);
+
+  const localIds = new Set([...friendsList, ...otherList].map((p) => p.id));
+  const extraUsers = foundUsers.filter((p) => !localIds.has(p.id));
+
   const renderPerson = (p: UserProfile) => {
     const online = onlineIds.has(p.id);
     const isFriend = friendSet.has(p.id);
     const hasIncoming = !!incomingReqMap[p.id];
     return (
       <div key={p.id} className="flex items-center rounded-2xl pr-2 transition hover:bg-md-container">
-        <button onClick={() => onOpenDirect(p.id)} className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 text-left">
+        <button onClick={() => (isFriend ? onOpenDirect(p.id) : onOpenUserProfile ? onOpenUserProfile(p) : onOpenDirect(p.id))} className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 text-left">
           <span
             onClick={(e) => {
               if (!onOpenUserProfile) return;
@@ -418,7 +419,7 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索好友、备注或昵称"
+              placeholder="搜索昵称 / 签名，添加新朋友"
               className="w-full bg-transparent text-[14px] text-md-on-surface placeholder:text-md-tertiary"
             />
             {query && (
@@ -479,11 +480,17 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({
             {otherList.map(renderPerson)}
           </div>
         )}
-        {filtered.length === 0 && (
+        {extraUsers.length > 0 && (
+          <div className="mt-2">
+            <div className="px-3 py-1.5 text-[12px] font-medium text-md-secondary">搜索到的其他用户 · {extraUsers.length}</div>
+            {extraUsers.map(renderPerson)}
+          </div>
+        )}
+        {filtered.length === 0 && extraUsers.length === 0 && (
           <div className="flex flex-col items-center px-8 pt-16 text-center">
             <Icon name="group" size={34} className="text-md-tertiary" />
             <p className="mt-3 text-[13px] leading-relaxed text-md-secondary">
-              {query ? '没有找到匹配的联系人' : '暂无其他用户。好友注册同一服务器后会出现在这里。'}
+              {query ? '没有找到匹配的用户，换个关键词试试' : '暂无其他用户。好友注册同一服务器后会出现在这里。'}
             </p>
           </div>
         )}
@@ -504,7 +511,8 @@ export const ContactsPane: React.FC<ContactsPaneProps> = ({
 
 export interface SharedChatActionProps {
   onSend: (content: string, replyToId?: string | null) => Promise<void>;
-  onSendFile?: (file: File, kind: 'image' | 'file', replyToId?: string | null) => Promise<void>;
+  onSendFile?: (file: File, kind: 'image' | 'file' | 'audio', replyToId?: string | null, transcript?: string) => Promise<void>;
+  onSaveTranscript?: (msgId: string, text: string) => Promise<void>;
   onRecall: (messageId: string) => Promise<void>;
   onToggleReaction: (messageId: string, emoji: string) => Promise<void>;
   onCopyText: (text: string) => void;
@@ -522,7 +530,6 @@ interface ChatRoomPaneProps extends SharedChatActionProps {
   online: boolean;
   onBack: () => void;
   isDesktop?: boolean;
-  onSelectLobby?: () => void;
   onOpenContacts?: () => void;
   hasMoreBefore?: boolean;
   onLoadOlder?: () => Promise<number>;
@@ -539,9 +546,9 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
   onBack,
   onSend,
   isDesktop,
-  onSelectLobby,
   onOpenContacts,
   onSendFile,
+  onSaveTranscript,
   onRecall,
   onToggleReaction,
   onCopyText,
@@ -574,6 +581,14 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const recorder = useVoiceRecorder({
+    onToast,
+    onDone: async (res) => {
+      if (!onSendFile || !conversation) return;
+      await onSendFile(res.file, 'audio', replyTarget?.id || null, res.transcript);
+      setReplyTarget(null);
+    },
+  });
   const pressTimerRef = useRef<number | undefined>(undefined);
   const startPtRef = useRef({ x: 0, y: 0 });
   const nearBottomRef = useRef(true);
@@ -659,26 +674,15 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
         <p className="mt-2.5 max-w-sm text-[14px] leading-relaxed text-md-secondary">
           在左侧选择一个会话继续聊天，或者找一位好友发起私聊。
         </p>
-        {(onSelectLobby || onOpenContacts) && (
+        {onOpenContacts && (
           <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
-            {onSelectLobby && (
-              <button
-                onClick={onSelectLobby}
-                className="flex h-11 items-center gap-2 rounded-full border border-md-outline px-5 text-[14px] font-medium text-md-primary transition hover:bg-md-sel/35"
-              >
-                <Icon name="forum" size={19} />
-                进入公共大厅
-              </button>
-            )}
-            {onOpenContacts && (
-              <button
-                onClick={onOpenContacts}
-                className="flex h-11 items-center gap-2 rounded-full bg-md-sel px-5 text-[14px] font-medium text-md-on-sel transition hover:opacity-90"
-              >
-                <Icon name="person" size={19} />
-                发起私聊
-              </button>
-            )}
+            <button
+              onClick={onOpenContacts}
+              className="flex h-11 items-center gap-2 rounded-full bg-md-sel px-5 text-[14px] font-medium text-md-on-sel transition hover:opacity-90"
+            >
+              <Icon name="person" size={19} />
+              找好友 / 发起私聊
+            </button>
           </div>
         )}
       </div>
@@ -929,7 +933,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
                           onPointerCancel={() => window.clearTimeout(pressTimerRef.current)}
                           className="max-w-full min-w-0 cursor-default select-text"
                         >
-                          <MessageBody msg={m} mine={mine} onOpenImage={onOpenImage} onJumpTo={(id) => (onJumpToMessage ? onJumpToMessage(id) : undefined)} />
+                          <MessageBody msg={m} mine={mine} onOpenImage={onOpenImage} onSaveTranscript={onSaveTranscript} onJumpTo={(id) => (onJumpToMessage ? onJumpToMessage(id) : undefined)} />
                         </div>
                         <button
                           onClick={(e) => {
@@ -987,6 +991,20 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
             </div>
           )}
           {uploading && <div className="mb-2 px-2 text-[12px] text-md-primary">正在上传并发送文件…</div>}
+          {recorder.recording && (
+            <div className="mb-2 flex items-center gap-2 rounded-2xl bg-rose-500/10 px-3.5 py-2 text-[12px] text-rose-600 dark:text-rose-300">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+              <span className="shrink-0 font-medium">
+                正在录音 {String(Math.floor(recorder.seconds / 60)).padStart(2, '0')}:{String(recorder.seconds % 60).padStart(2, '0')}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-md-secondary">
+                {recorder.liveText ? `识别：${recorder.liveText}` : '说话中…再点麦克风结束发送'}
+              </span>
+              <button type="button" onClick={recorder.cancel} className="shrink-0 text-[12px] text-md-secondary">
+                取消
+              </button>
+            </div>
+          )}
           <input ref={imageInputRef} type="file" accept="image/*" className="hidden" onChange={(e) => handleFilePicked(e, 'image')} />
           <input ref={fileInputRef} type="file" className="hidden" onChange={(e) => handleFilePicked(e, 'file')} />
 
@@ -1041,6 +1059,19 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
               className="flex h-10 w-9 shrink-0 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container-high disabled:opacity-40"
             >
               <Icon name="attach_file" size={21} />
+            </button>
+            <button
+              type="button"
+              onClick={() => (recorder.recording ? recorder.stop() : recorder.start())}
+              disabled={!onSendFile || uploading || recorder.busy}
+              title={recorder.recording ? '停止并发送语音' : '发送语音消息'}
+              aria-label={recorder.recording ? '停止录音并发送' : '发送语音'}
+              data-testid="mobile-voice-btn"
+              className={`flex h-10 w-9 shrink-0 items-center justify-center rounded-full transition disabled:opacity-40 ${
+                recorder.recording ? 'bg-rose-500 text-white' : 'text-md-secondary hover:bg-md-container-high'
+              }`}
+            >
+              <Icon name={recorder.recording ? 'stop_circle' : 'mic'} size={21} />
             </button>
             <textarea
               ref={inputRef}
@@ -1231,6 +1262,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
       const updated = await backend.updateMyProfile({ username: username.trim().slice(0, 24), bio: bio.trim().slice(0, 120) });
       onProfileUpdated(updated);
       setEditing(false);
+      onToast?.('资料已保存');
     } catch (err: any) {
       onToast?.(err?.message || '保存资料失败');
     } finally {
@@ -1302,18 +1334,18 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
                 className="flex h-10 items-center gap-1.5 rounded-full border border-md-outline px-4 text-[13px] font-medium text-md-primary transition hover:bg-md-container"
               >
                 <Icon name="edit" size={16} />
-                编辑资料
+                修改用户名
               </button>
             </div>
           ) : (
             <div className="space-y-3.5">
               <div>
-                <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">昵称</label>
+                <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">用户名（好友看到的名称）</label>
                 <input
                   value={username}
                   maxLength={24}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="昵称"
+                  placeholder="用户名"
                   className="h-11 w-full rounded-xl border border-md-outline bg-md-surface px-3.5 text-[15px] text-md-on-surface focus:border-md-primary focus:ring-2 focus:ring-md-primary/20"
                 />
               </div>

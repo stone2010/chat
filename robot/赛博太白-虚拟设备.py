@@ -61,12 +61,16 @@ MARKREAD_KW = ('标记已读', '标为已读', '都标为已读', '全部标为�
 TOOLS = [
     {
         'name': 'chat_send_message',
-        'description': '发送一条短消息给同学/好友。当用户说"给同学发消息""告诉某人""帮我发""转告"时调用。不填 conversation 就默认发给同学的私聊；text 不超过 200 字。',
+        'description': '发送一条短消息给同学/好友。当用户说"给同学发消息""告诉某人""帮我发""转告""帮我回复一下"时调用。'
+                       '收件人规则：1) 用户明确说了发给谁就填 conversation（好友昵称）；'
+                       '2) 用户没说发给谁时：如果已知配置了默认回复人就直接不填 conversation（系统会发给默认回复人）；'
+                       '3) 如果既没配置默认回复人、也不是在回复刚读过的消息，请先不要调用本工具，先用一句话问清楚「要发给谁」，等用户回答后再调用；'
+                       '4) 如果用户刚让你读了某人的未读消息，接着说"帮我回复一下…"，不填 conversation 就会回复给刚读消息的那个人。text 不超过 200 字。',
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'text': {'type': 'string', 'description': '要发送的消息内容'},
-                'conversation': {'type': 'string', 'description': '目标会话名或会话 ID；不填或填「同学/朋友/私聊」默认发给同学私聊，填「公共大厅」发到群聊'}
+                'conversation': {'type': 'string', 'description': '目标好友昵称或群名；不填表示发给默认回复人 / 刚读过消息的人 / 最近私聊'}
             },
             'required': ['text']
         }
@@ -107,6 +111,16 @@ TOOLS = [
                 'message_id': {'type': 'string', 'description': '指定要撤回的消息 ID；一般不填，默认撤回最近一条'}
             }
         }
+    },
+    {
+        'name': 'chat_voice_to_text',
+        'description': '把对方发来的最新一条语音消息转成文字并朗读。当用户说"把语音转文字""这条语音说了什么""听不清，转成文字"时调用。',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'conversation': {'type': 'string', 'description': '会话名；不填默认最近私聊 / 默认回复人'}
+            }
+        }
     }
 ]
 
@@ -114,11 +128,15 @@ TOOLS = [
 DEFAULT_PERSONA = {
     'nick': 'AI',
     'prompt': '你是 AI，一个简洁可靠的语音助手。说话自然、不啰嗦，回答尽量短，适合语音播报；'
-              '用户没有手机，主要靠你帮他把话发给同学，也帮他读消息、撤回消息。'
-              '当用户说「给同学/朋友发消息」「告诉他…」「转告…」时，直接调用 chat_send_message 工具，'
-              '不要填 conversation（默认就是同学私聊），把要说的话完整放进 text，发送后简短确认即可。'
+              '用户没有手机，主要靠你帮他把话发给同学，也帮他读消息、撤回消息、把语音转成文字。'
+              '发消息规则：用户明确说了发给谁，就把对方昵称填进 conversation；'
+              '用户没说发给谁时，如果系统已经配置了「默认回复人」，可以直接调用 chat_send_message 不填 conversation；'
+              '如果没有默认回复人，先问一句「要发给谁呀」，不要自己猜；'
+              '如果刚用 chat_latest_messages 读过某个人的消息，用户接着说「帮我回复一下…」「回他…」，直接调用 chat_send_message 不填 conversation，系统会自动发给刚读消息的那个人。'
+              '当用户说「给同学/朋友发消息」「告诉他…」「转告…」时调用 chat_send_message，把要说的话完整放进 text，发送后简短确认即可。'
               '当用户说「读一下消息」「有什么新消息」时调用 chat_latest_messages（会自动标记已读）；'
-              '说「撤回刚才发的消息」时调用 chat_recall_message；说「标记已读」时调用 chat_mark_read。',
+              '说「撤回刚才发的消息」时调用 chat_recall_message；说「标记已读」时调用 chat_mark_read；'
+              '说「把语音转文字」时调用 chat_voice_to_text。',
     'voice': 'zh-CN-XiaoxiaoNeural',
 }
 PERSONA_PRESETS = {
@@ -157,7 +175,7 @@ def load_cfg():
     # 默认全新未绑定身份，不预置已绑定 MAC、也不预置他人 Chat 设备 token
     defaults = {**gen_identity(), 'device_token': '', 'persona': dict(DEFAULT_PERSONA),
                 'api_key': gen_api_key(), 'openai_base_url': '', 'openai_api_key': '',
-                'openai_model': 'gpt-4o-mini', 'auto_broadcast': False}
+                'openai_model': 'gpt-4o-mini', 'auto_broadcast': False, 'default_reply': ''}
     loaded = {}
     if os.path.exists(CFG_PATH):
         try:
@@ -260,14 +278,35 @@ def bridge_call(device_token, action, args=None):
         return json.loads(r.read().decode())
 
 
+def publish_pairing(device_token, code):
+    """把 xiaozhi 6 位配对码发布到云端（chat_devices.xiaozhi_pairing_code），
+    网页 Live 聊天在本地服务不可达时也能从 Supabase 读到码引导用户去 xiaozhi.me 配对。
+    code 传空表示清除（配对成功后调用）。失败静默，不影响语音主流程。"""
+    tok = (device_token or '').strip()
+    if not tok:
+        return
+    try:
+        payload = json.dumps({'p_token': tok, 'p_code': code or ''}).encode()
+        req = urllib.request.Request(SUPABASE + '/rest/v1/rpc/chat_device_set_pairing', data=payload, headers={
+            'apikey': ANON_KEY, 'Authorization': 'Bearer ' + ANON_KEY, 'Content-Type': 'application/json'
+        }, method='POST')
+        with urllib.request.urlopen(req, timeout=15) as r:
+            json.loads(r.read().decode())
+    except Exception:
+        pass
+
+
 GENERIC_CONV_WORDS = ('同学', '朋友', '好友', '对方', '他', '她', '私聊', '默认', '那个人')
 GROUP_CONV_WORDS = ('群', '大厅', '公共')
 
 
-def resolve_conv(tok, hint=''):
+def resolve_conv(tok, hint='', default_reply='', last_conv_id=''):
     """把口述的会话名/ID 解析成精确的会话 ID。
-    泛称（空 / 同学 / 朋友 / 私聊 / 发消息）默认指向唯一的 direct 私聊会话（同学），
-    解决 direct 会话 name 为 NULL、按「私聊」名称匹配不到的问题。
+    未指明收件人时的优先级：
+      1) 用户本次明确说的会话名/昵称；
+      2) 刚读过消息的那个会话（用户说「帮我回复一下…」直接回给原发送者）；
+      3) 配置的「默认回复人」（好友昵称）；
+      4) 最近有消息的私聊会话。
     返回 (conv_id, display_name)。"""
     try:
         r = bridge_call(tok, 'conversations')
@@ -279,10 +318,28 @@ def resolve_conv(tok, hint=''):
     generic = (not h) or (any(w in h for w in GENERIC_CONV_WORDS)
                           and not any(w in h for w in GROUP_CONV_WORDS))
     if generic:
+        # 明确点名了默认回复人之外的好友/群名时，先做精确匹配
+        if h and len(h) > 1:
+            for c in convs:
+                nm = c.get('name') or ''
+                if nm and (h == nm or nm in h or h in nm):
+                    return c['id'], nm
+        if last_conv_id:
+            for c in convs:
+                if c['id'] == last_conv_id:
+                    return c['id'], (c.get('name') or '会话')
+        if default_reply:
+            for c in direct:
+                nm = c.get('name') or ''
+                if nm and (nm == default_reply or default_reply in nm or nm in default_reply):
+                    return c['id'], nm
         if direct:
             c = direct[0]
             return c['id'], (c.get('name') or '同学')
-        return '10000000-0000-0000-0000-000000000001', '公共大厅'
+        if convs:
+            c = convs[0]
+            return c['id'], (c.get('name') or '会话')
+        return '', ''
     for c in convs:  # 精确 ID
         if c['id'] == h:
             return c['id'], (c.get('name') or '会话')
@@ -442,7 +499,7 @@ class EventHub:
             self.seq += 1
             ev = {'seq': self.seq, 'kind': kind, **data}
             self.events.append(ev)
-            if kind in ('conn', 'status', 'call', 'mute', 'activation', 'persona', 'broadcast', 'face'):
+            if kind in ('conn', 'status', 'call', 'mute', 'activation', 'persona', 'broadcast', 'face', 'transcript', 'chat'):
                 self.state[kind] = ev
             if len(self.events) > 300:
                 self.events = self.events[-150:]
@@ -480,6 +537,13 @@ class VirtualDevice:
         self.broadcasting = False     # 正在本地播报提醒，避免与云端 TTS 争抢扬声器
         self.last_level = 0.0        # 电平事件节流时间戳
         self.activation = ''
+        self.published_code = ''      # 已发布到云端的配对码（去重 + 定期续期）
+        self.pairing_published_at = 0.0
+        self.last_read_conv_id = ''   # 最近一次朗读/查看的会话（「帮我回复一下」默认回给它）
+        self.asr_capture = False      # 正在把一段音频走官方云转写（/asr 与语音转文字工具）
+        self.asr_text = ''
+        self.asr_event = None
+        self.input_open = False       # 麦克风采集是否已打开（仅通话/聆听时打开）
         # 本地 VAD + 实时转写状态
         self.mic_rms = 0.0           # 当前麦克风原始电平（自检用）
         self.vad_speaking = False    # 本地 VAD 是否检测到人在说话
@@ -504,10 +568,19 @@ class VirtualDevice:
 
     # ---------- 音频 ----------
     def start_audio(self):
+        """建立音频输出（扬声器）与 OPUS 编解码；麦克风在真正开始聆听/通话时才打开。"""
         self.codec = OpusCodec(self.down_sr)
+        self.stream_out = sd.OutputStream(samplerate=self.down_sr, channels=1, dtype='float32',
+                                         blocksize=int(self.down_sr * FRAME_MS / 1000),
+                                         callback=self._spk_cb)
+        self.stream_out.start()
+
+    def open_input(self):
+        """按需打开麦克风采集（通话/流式聆听期间才占用麦克风）。"""
+        if self.input_open and self.stream_in is not None:
+            return
         in_dev = self.cfg.get('input_device')
         if in_dev is None:
-            # 脚本自己挑麦克风，无需用户在界面上选设备
             in_dev, note = auto_pick_mic()
             self.cfg['input_device'] = in_dev
             self.hub.push('status', text=note)
@@ -526,10 +599,19 @@ class VirtualDevice:
                                             blocksize=in_bs, callback=self._mic_cb)
             self.stream_in.start()
             self.hub.push('status', text='指定输入设备不可用，已回退默认麦克风')
-        self.stream_out = sd.OutputStream(samplerate=self.down_sr, channels=1, dtype='float32',
-                                         blocksize=int(self.down_sr * FRAME_MS / 1000),
-                                         callback=self._spk_cb)
-        self.stream_out.start()
+        self.input_open = True
+
+    def close_input(self):
+        try:
+            if self.stream_in:
+                self.stream_in.stop()
+                self.stream_in.close()
+        except Exception:
+            pass
+        self.stream_in = None
+        self.input_open = False
+        self.vad_speaking = False
+        self.vad_sent = False
 
     def _mic_cb(self, indata, frames, cbtime, status):
         x = indata[:, 0]
@@ -636,22 +718,31 @@ class VirtualDevice:
             self.hub.push('level', who='spk', v=min(1.0, rms * 12))
 
     def stop_audio(self):
-        for s in (self.stream_in, self.stream_out):
-            try:
-                if s: s.stop(); s.close()
-            except Exception:
-                pass
-        self.stream_in = self.stream_out = None
+        self.close_input()
+        try:
+            if self.stream_out:
+                self.stream_out.stop()
+                self.stream_out.close()
+        except Exception:
+            pass
+        self.stream_out = None
 
     # ---------- MCP ----------
+    def _resolve_target(self, hint=''):
+        return resolve_conv(self.cfg['device_token'], hint,
+                            default_reply=self.cfg.get('default_reply') or '',
+                            last_conv_id=self.last_read_conv_id)
+
     def exec_tool(self, name, arguments):
         tok = self.cfg['device_token']
         try:
             if name == 'chat_send_message':
                 text = str(arguments.get('text', '')).strip()
-                conv_id, conv_name = resolve_conv(tok, arguments.get('conversation') or '')
+                conv_id, conv_name = self._resolve_target(arguments.get('conversation') or '')
                 if not text:
                     return '消息内容为空'
+                if not conv_id:
+                    return '还没有可发送的好友会话，请先在网页端添加好友并发起私聊'
                 r = bridge_call(tok, 'send', {'conversation': conv_id, 'text': text})
                 if r.get('ok'):
                     label = r.get('conversation', conv_name)
@@ -665,18 +756,52 @@ class VirtualDevice:
                 self.hub.push('status', text='未读消息：%d 条' % n)
                 return '当前有 %d 条未读消息' % n
             elif name == 'chat_latest_messages':
-                conv_id, conv_name = resolve_conv(tok, arguments.get('conversation') or '')
+                conv_id, conv_name = self._resolve_target(arguments.get('conversation') or '')
                 lim = min(8, max(1, int(arguments.get('limit', 5))))
                 r = bridge_call(tok, 'messages', {'conversation': conv_id, 'limit': lim})
                 msgs = r.get('messages', []) if r.get('ok') else []
                 if not msgs:
                     return '「%s」里暂时没有消息' % conv_name
+                if r.get('conversation_id'):
+                    self.last_read_conv_id = r.get('conversation_id')
                 # 朗读后即视为已读：同步水位，避免网页/语音都读过却仍全是未读
                 try:
                     bridge_call(tok, 'mark_read', {'conversation': conv_id})
                 except Exception:
                     pass
-                return '；'.join('%s说：%s' % (m.get('from', '对方'), m.get('text', '')) for m in msgs)
+                parts = []
+                last_audio = ''
+                for m in msgs:
+                    who = m.get('from', '对方')
+                    if m.get('type') == 'audio':
+                        last_audio = m.get('url') or last_audio
+                        tr = (m.get('text') or '').strip()
+                        parts.append('%s发来一条语音消息%s' % (who, ('：' + tr) if tr and tr != '[语音消息]' else ''))
+                    else:
+                        parts.append('%s说：%s' % (who, m.get('text', '')))
+                if last_audio:
+                    # 语音消息在云端朗读结束后自动播放原声（不重复朗读文字）
+                    self._play_audio_later(last_audio)
+                return '；'.join(parts)
+            elif name == 'chat_voice_to_text':
+                conv_id, conv_name = self._resolve_target(arguments.get('conversation') or '')
+                r = bridge_call(tok, 'messages', {'conversation': conv_id, 'limit': 6})
+                msgs = r.get('messages', []) if r.get('ok') else []
+                audio_msg = next((m for m in reversed(msgs) if m.get('type') == 'audio' and m.get('url')), None)
+                if not audio_msg:
+                    return '「%s」里没有可转文字的语音消息' % conv_name
+                if r.get('conversation_id'):
+                    self.last_read_conv_id = r.get('conversation_id')
+                text = self.transcribe_url(audio_msg.get('url'))
+                if not text:
+                    return '这条语音没有识别出文字（可能太短或音质不清）'
+                try:
+                    if audio_msg.get('id'):
+                        bridge_call(tok, 'set_transcript', {'message_id': audio_msg['id'], 'text': text})
+                except Exception:
+                    pass
+                self.hub.push('status', text='语音转文字：' + text)
+                return '语音转文字结果是：' + text
             elif name == 'chat_mark_read':
                 conv = str(arguments.get('conversation') or '').strip()
                 args = {'conversation': conv} if conv else {}
@@ -733,6 +858,12 @@ class VirtualDevice:
                     # 未绑定：官方云返回 6 位配对码，等待用户在 xiaozhi.me 添加设备
                     self.activation = act.get('code', '')
                     self.hub.push('activation', code=self.activation, paired=False)
+                    # 同步发布到云端：网页 Live 聊天无需本地服务也能看到配对码
+                    if self.activation and self.activation != self.published_code:
+                        self.published_code = self.activation
+                        self.pairing_published_at = time.monotonic()
+                        asyncio.create_task(asyncio.to_thread(
+                            publish_pairing, self.cfg.get('device_token'), self.activation))
                 else:
                     # 已绑定：配对码消失，设备正式连上用户自己的智能体
                     was_unbound = bool(self.activation)
@@ -740,6 +871,9 @@ class VirtualDevice:
                     self.hub.push('activation', code='', paired=True)
                     if was_unbound:
                         self.hub.push('status', text='配对成功！已连上你的 xiaozhi.me 智能体')
+                        self.published_code = ''
+                        asyncio.create_task(asyncio.to_thread(
+                            publish_pairing, self.cfg.get('device_token'), ''))
                 headers = {'Authorization': 'Bearer ' + (token or ''), 'Protocol-Version': '1',
                            'Device-Id': self.cfg['mac'], 'Client-Id': self.cfg['client_id']}
                 self.hub.push('status', text='正在连接官方云 ' + ws_url)
@@ -764,6 +898,7 @@ class VirtualDevice:
                     if self.want_stream:
                         self.stream_on = True
                         self.speaking = False
+                        self.open_input()
                         self.hub.push('face', face='listen')
                         await ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
                                                   'state': 'start', 'mode': 'auto'}))
@@ -825,6 +960,12 @@ class VirtualDevice:
                     self.pending_finalize = False
                     self.detect_pending = False
                     txt = j.get('text', '')
+                    if self.asr_capture:
+                        # 语音转文字（/asr 或 chat_voice_to_text）：只取转写结果，不进入对话
+                        self.asr_text = str(txt or '')
+                        if self.asr_event:
+                            self.asr_event.set()
+                        continue
                     cmd = self._check_broadcast_cmd(txt)
                     if cmd is not None:
                         # 语音开/关「消息自动播报」：本地即时生效，无需云端理解该指令
@@ -919,12 +1060,20 @@ class VirtualDevice:
                 await asyncio.sleep(4)
                 if not self.running or not self.activation:
                     break
+                # 每 10 分钟续期一次云端配对码，保证网页端 30 分钟新鲜窗口内可见
+                if self.activation and time.monotonic() - self.pairing_published_at > 600:
+                    self.pairing_published_at = time.monotonic()
+                    asyncio.create_task(asyncio.to_thread(
+                        publish_pairing, self.cfg.get('device_token'), self.activation))
                 try:
                     cfg = await asyncio.to_thread(ota, self.cfg)
                     if not cfg.get('activation'):
                         self.activation = ''
                         self.hub.push('activation', code='', paired=True)
                         self.hub.push('status', text='检测到配对成功，正在重连你的智能体…')
+                        self.published_code = ''
+                        asyncio.create_task(asyncio.to_thread(
+                            publish_pairing, self.cfg.get('device_token'), ''))
                         if self.ws:
                             await self.ws.close()
                         break
@@ -1108,53 +1257,158 @@ class VirtualDevice:
             self.hub.push('status', text=msg)
             self._speak_local(msg)
 
+    def _play_pcm_blocking(self, pcm):
+        """把 16kHz float32 单声道 PCM 直接推到扬声器播放并等待播完。"""
+        sr = self.down_sr or SR_UP
+        if sr != SR_UP:
+            af = av.AudioFrame.from_ndarray(pcm.reshape(1, -1).astype(np.float32), format='fltp', layout='mono')
+            af.sample_rate = SR_UP
+            rs = av.AudioResampler(format='fltp', layout='mono', rate=sr)
+            pcm = np.concatenate([rf.to_ndarray().reshape(-1).astype(np.float32) for rf in rs.resample(af)])
+        self.broadcasting = True
+        self.speaking = True
+        while not self.play_q.empty():
+            try: self.play_q.get_nowait()
+            except queue.Empty: break
+        self.play_q.put_nowait(pcm)
+        self.hub.push('face', face='talk')
+        time.sleep(len(pcm) / float(sr) + 0.35)
+        self.broadcasting = False
+        self.speaking = False
+        while not self.audio_q.empty():
+            try: self.audio_q.get_nowait()
+            except queue.Empty: break
+        if self.stream_on and self.ws and self.loop and self.running:
+            async def _resume():
+                try:
+                    await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
+                                                   'state': 'start', 'mode': 'auto'}))
+                    self.hub.push('face', face='listen')
+                    self.hub.push('status', text='随时开口，继续说话…')
+                except Exception:
+                    pass
+            self.loop.call_soon_threadsafe(lambda: asyncio.create_task(_resume()))
+        else:
+            self.hub.push('face', face='idle')
+
     def _speak_local(self, text):
         """本地合成并直接推扬声器播报短提醒（不经云端、不依赖麦克风）。"""
         voice = (self.cfg.get('persona') or {}).get('voice') or 'zh-CN-XiaoxiaoNeural'
         def run():
             try:
                 pcm = self._tts_to_pcm(text, voice)  # 16kHz float32
-                sr = self.down_sr or SR_UP
-                if sr != SR_UP:
-                    af = av.AudioFrame.from_ndarray(pcm.reshape(1, -1).astype(np.float32),
-                                                    format='fltp', layout='mono')
-                    af.sample_rate = SR_UP
-                    rs = av.AudioResampler(format='fltp', layout='mono', rate=sr)
-                    pcm = np.concatenate([rf.to_ndarray().reshape(-1).astype(np.float32)
-                                          for rf in rs.resample(af)])
-                self.broadcasting = True
-                self.speaking = True
-                while not self.play_q.empty():
-                    try: self.play_q.get_nowait()
-                    except queue.Empty: break
-                self.play_q.put_nowait(pcm)
-                self.hub.push('face', face='talk')
-                time.sleep(len(pcm) / float(sr) + 0.35)
+                self._play_pcm_blocking(pcm)
             except Exception as e:
-                self.hub.push('status', text='播报合成失败：' + str(e)[:80])
-            finally:
                 self.broadcasting = False
                 self.speaking = False
-                while not self.audio_q.empty():
-                    try: self.audio_q.get_nowait()
-                    except queue.Empty: break
-                if self.stream_on and self.ws and self.loop and self.running:
-                    async def _resume():
-                        try:
-                            await self.ws.send(json.dumps({'type': 'listen', 'session_id': self.sid,
-                                                           'state': 'start', 'mode': 'auto'}))
-                            self.hub.push('face', face='listen')
-                            self.hub.push('status', text='随时开口，继续说话…')
-                        except Exception:
-                            pass
-                    self.loop.call_soon_threadsafe(lambda: asyncio.create_task(_resume()))
-                else:
-                    self.hub.push('face', face='idle')
+                self.hub.push('status', text='播报合成失败：' + str(e)[:80])
         threading.Thread(target=run, daemon=True).start()
 
+    @staticmethod
+    def _decode_audio_bytes(data):
+        """把 webm/opus、mp4/aac、ogg 等任意常见音频解码成 16kHz float32 单声道 PCM。"""
+        import io
+        out = []
+        with av.open(io.BytesIO(data)) as container:
+            stream = next((s for s in container.streams if s.type == 'audio'), None)
+            if stream is None:
+                return np.zeros(0, dtype=np.float32)
+            rs = av.AudioResampler(format='fltp', layout='mono', rate=SR_UP)
+            for frame in container.decode(stream):
+                frame.pts = None
+                for rf in rs.resample(frame):
+                    out.append(rf.to_ndarray().reshape(-1).astype(np.float32))
+        if not out:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(out)
+
+    def _play_audio_url(self, url):
+        """下载聊天里的语音消息并在本机扬声器播放原声。"""
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'cyber-taibai/1.0'})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read()
+            pcm = self._decode_audio_bytes(data)
+            if pcm.size == 0:
+                self.hub.push('status', text='语音消息为空，无法播放')
+                return False
+            self.hub.push('status', text='正在播放对方的语音消息…')
+            self._play_pcm_blocking(pcm)
+            return True
+        except Exception as e:
+            self.hub.push('status', text='语音播放失败：' + str(e)[:80])
+            return False
+
+    def _play_audio_later(self, url):
+        """等当前云端 TTS 朗读结束后再播放语音原声，避免两个声音叠在一起。"""
+        def run():
+            t0 = time.monotonic()
+            while (self.speaking or self.text_busy) and time.monotonic() - t0 < 20:
+                time.sleep(0.15)
+            time.sleep(0.35)
+            self._play_audio_url(url)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _transcribe_pcm(self, pcm, timeout=15.0):
+        """把 16kHz PCM 通过官方云 ASR 转成文字（复用设备正常上行链路）。"""
+        if not self.connected or not self.ws or not self.sid or not self.loop:
+            return ''
+        if pcm is None or len(pcm) < int(SR_UP * 0.2):
+            return ''
+        ev = threading.Event()
+        self.asr_event = ev
+        self.asr_text = ''
+        self.asr_capture = True
+        prev_stream = self.stream_on
+        def send(msg):
+            if self.ws and self.loop:
+                asyncio.run_coroutine_threadsafe(self.ws.send(json.dumps(msg)), self.loop).result(timeout=3)
+        try:
+            send({'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'auto'})
+            for i in range(0, len(pcm), FRAME_SAMPLES):
+                chunk = pcm[i:i + FRAME_SAMPLES]
+                if len(chunk) < FRAME_SAMPLES:
+                    chunk = np.pad(chunk, (0, FRAME_SAMPLES - len(chunk)))
+                self.audio_q.put_nowait(chunk)
+                time.sleep(FRAME_MS / 1000.0)
+            send({'type': 'listen', 'session_id': self.sid, 'state': 'stop'})
+            ev.wait(timeout)
+            try:
+                send({'type': 'abort', 'session_id': self.sid})
+            except Exception:
+                pass
+            text = (self.asr_text or '').strip()
+            if prev_stream and self.ws and self.running:
+                try:
+                    send({'type': 'listen', 'session_id': self.sid, 'state': 'start', 'mode': 'auto'})
+                except Exception:
+                    pass
+            return text
+        except Exception:
+            return ''
+        finally:
+            self.asr_capture = False
+            self.asr_event = None
+            self.pending_finalize = False
+            self.text_input_expect = None
+
+    def transcribe_url(self, url):
+        """下载聊天语音消息并转写成文字；设备未连上官方云或解码失败返回空字符串。"""
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'cyber-taibai/1.0'})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read()
+            pcm = self._decode_audio_bytes(data)
+            if pcm.size == 0:
+                return ''
+            return self._transcribe_pcm(pcm)
+        except Exception as e:
+            self.hub.push('status', text='语音转文字失败：' + str(e)[:80])
+            return ''
+
     def broadcast_tick(self):
-        """自主检查新消息（单次轻量 RPC）：无新消息静默过滤（不显示不朗读）；
-        有新消息则隐去提问、以主动消息形式提示并朗读。"""
+        """自主检查新消息（单次轻量 RPC）：只在「自动朗读已打开且有未读」时出声，
+        其余时间完全静默。有新消息时朗读来源与内容，语音消息直接播放原声。"""
         if not self.auto_broadcast or not self.connected or self.broadcasting:
             return {'ok': True, 'announced': False}
         tok = (self.cfg.get('device_token') or '').strip()
@@ -1172,10 +1426,42 @@ class VirtualDevice:
             if unread <= self.last_broadcast_unread:
                 return {'ok': True, 'unread': unread, 'announced': False}
             self.last_broadcast_unread = unread
-            tip = '叮，你有 %d 条新消息' % unread
+            # 取有未读的会话，朗读其中的新消息
+            conv_id, conv_name, preview = '', '', ''
+            audio_url = ''
+            try:
+                cv = bridge_call(tok, 'conversations').get('conversations', [])
+                target = next((c for c in cv if int(c.get('unread') or 0) > 0), None)
+                if target:
+                    conv_id, conv_name = target['id'], target.get('name') or '对方'
+                    rr = bridge_call(tok, 'messages', {'conversation': conv_id, 'limit': 4})
+                    msgs = [m for m in rr.get('messages', []) if m.get('from') != '我'] or rr.get('messages', [])
+                    parts = []
+                    for m in msgs:
+                        if m.get('type') == 'audio':
+                            audio_url = m.get('url') or audio_url
+                            tr = (m.get('text') or '').strip()
+                            parts.append('一条语音消息' + ('：' + tr if tr and tr != '[语音消息]' else ''))
+                        else:
+                            parts.append(str(m.get('text') or ''))
+                    preview = '，'.join(parts)[:120]
+                    try:
+                        bridge_call(tok, 'mark_read', {'conversation': conv_id})
+                    except Exception:
+                        pass
+                    self.last_read_conv_id = conv_id
+            except Exception:
+                pass
+            tip = '叮，%s发来新消息' % (conv_name or '好友')
+            if preview:
+                tip += '：' + preview
             self.hub.push('chat', who='AI', text=tip)  # 主动消息样式，无任何提问气泡
-            self.hub.push('status', text='消息自动播报：' + tip)
-            self._speak_local(tip)
+            self.hub.push('status', text='消息自动朗读：' + tip)
+            if audio_url:
+                # 语音消息：直接播放原声
+                threading.Thread(target=self._play_audio_url, args=(audio_url,), daemon=True).start()
+            else:
+                self._speak_local(tip)
             return {'ok': True, 'unread': unread, 'announced': True, 'tip': tip}
         except Exception as e:
             return {'ok': False, 'error': str(e)[:120]}
@@ -1218,12 +1504,14 @@ class VirtualDevice:
         if on:
             self.muted = False
             self._play_tone([523.25, 659.25])  # C5→E5 柔和上行，接通感
+            self.open_input()
             self.set_stream(True)
             self.hub.push('call', on=True)
         else:
             self.muted = False
             self._play_tone([587.33, 440.0])   # D5→A4 下行，挂断感
             self.set_stream(False)
+            self.close_input()
             self.hub.push('call', on=False)
 
     def set_mute(self, on):
@@ -1278,6 +1566,13 @@ class VirtualDevice:
     def set_stream(self, on):
         """打开/关闭流式语音：打开后 listen mode=auto 持续推流，云端 VAD 自动断句。"""
         self.want_stream = on
+        if on:
+            try:
+                self.open_input()
+            except Exception as e:
+                self.hub.push('status', text='麦克风打开失败：' + str(e)[:80])
+        elif not self.call_mode:
+            self.close_input()
         if not self.ws or not self.sid or not self.connected or self.stream_on == on:
             return
         self.stream_on = on
@@ -1315,7 +1610,10 @@ body{background:var(--paper);color:var(--ink);font-family:-apple-system,"Microso
 .shell.nod{transform:rotate(-3deg) translateY(2px)}
 .oled{background:var(--oled);border-radius:16px;height:170px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;box-shadow:inset 0 0 40px rgba(124,224,195,.08)}
 .oled svg{width:140px;height:108px;filter:drop-shadow(0 0 7px rgba(124,224,195,.45))}
-.oled-label{position:absolute;bottom:10px;left:0;right:0;text-align:center;font:9px Consolas,monospace;letter-spacing:.12em;color:#6EE7C8}
+.oled-label{position:absolute;bottom:8px;left:0;right:0;text-align:center;font:9px Consolas,monospace;letter-spacing:.12em;color:#6EE7C8}
+.oled-ticker{position:absolute;left:0;right:0;bottom:24px;height:20px;overflow:hidden;pointer-events:none;white-space:nowrap}
+.oled-ticker span{display:inline-block;white-space:nowrap;padding-left:100%;font:12px/20px -apple-system,"Microsoft YaHei UI",sans-serif;color:#7CE0C3;animation:oledScroll 8s linear infinite}
+@keyframes oledScroll{0%{transform:translateX(0)}100%{transform:translateX(-100%)}}
 .mike{width:86px;height:86px;border-radius:50%;border:none;cursor:pointer;margin:18px auto 6px;background:var(--brand);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;box-shadow:0 10px 26px rgba(37,99,235,.3);font-size:12px;font-weight:700;transition:.18s}
 .mike:hover{transform:translateY(-2px)}.mike.rec{background:#EF4444;box-shadow:0 0 0 12px rgba(239,68,68,.14),0 10px 26px rgba(239,68,68,.3)}
 .mike:disabled{background:#D4D4D8;cursor:not-allowed;box-shadow:none}
@@ -1334,7 +1632,7 @@ body{background:var(--paper);color:var(--ink);font-family:-apple-system,"Microso
  <div class="head"><span class="dot" id="dot"></span><span id="brandNick">AI</span><button type="button" class="bcast" id="bcastBtn" role="switch" aria-checked="false" title="消息自动朗读开关（有新消息时主动提示并朗读）"><span class="knob"></span><span id="bcastText">自动朗读</span></button></div>
  <div class="stage">
   <div class="shell" id="shell">
-   <div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
+   <div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-ticker"><span id="ticker"></span></div><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
    <button class="mike" id="mike" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg><span id="mikeText">连接中…</span></button>
    <div class="status" id="status">正在连接…</div>
   </div>
@@ -1353,7 +1651,8 @@ const FACES={
 const LABEL={idle:'IDLE · 待机中',listen:'LISTENING · 聆听中',think:'THINKING · 思考中',talk:'SPEAKING · 说话中',happy:'HAPPY · 完成'};
 let seq=0,rec=false,connected=false,bcastOn=false;
 const $=id=>document.getElementById(id);
-function face(k){$('face').innerHTML=FACES[k]||FACES.idle;$('oledLabel').textContent=LABEL[k]||(k||'').toUpperCase();if(k==='happy'||k==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}}
+function face(k){$('face').innerHTML=FACES[k]||FACES.idle;$('oledLabel').textContent=LABEL[k]||(k||'').toUpperCase();if(k==='happy'||k==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}if(k==='idle'||k==='listen')ticker('')}
+function ticker(t){const el=$('ticker');const s=String(t||'').trim();if(!s){el.textContent='';el.style.animation='none';return}if(el.textContent===s&&el.style.animation&&el.style.animation!=='none')return;el.textContent=s;el.style.animation='none';void el.offsetWidth;const dur=Math.max(4,Math.min(18,s.length*0.32));el.style.animation='oledScroll '+dur+'s linear infinite'}
 async function post(p,b){return fetch(p,b===undefined?{}:b===1?{method:'POST'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>r.json())}
 function syncBtn(){
  $('mike').disabled=!connected;
@@ -1382,6 +1681,9 @@ async function poll(){
    }
    else if(e.kind==='persona')$('brandNick').textContent=e.nick||'AI';
    else if(e.kind==='broadcast'){bcastOn=!!e.on;syncBcast()}
+   else if(e.kind==='transcript')ticker(e.text||'');
+   else if(e.kind==='chat'&&e.who==='AI')ticker(e.text||'');
+   else if(e.kind==='vad'&&e.on)ticker('正在聆听…');
   }
  }catch(e){}
  setTimeout(poll,200);
@@ -1394,6 +1696,7 @@ hub = EventHub()
 INSTANCE_ID = uuid.uuid4().hex  # 每次服务启动不同，网页端据此识别服务重启并重置事件序号
 dev = None
 dev_lock = threading.Lock()
+LAST_HTTP = time.monotonic()   # 最近一次网页/接口访问时间（无人访问且不在通话时自动退出，避免后台常驻）
 PUBLIC_URL = ''  # 公网隧道地址，由启动脚本写入文件供前端读取
 PUBLIC_URL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_public_url.txt')
 
@@ -1632,6 +1935,8 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
+        global LAST_HTTP
+        LAST_HTTP = time.monotonic()
         p = self.path.split('?')[0]
         if p.startswith('/v1/'):
             if handle_openai(self, p):
@@ -1662,6 +1967,10 @@ class Handler(BaseHTTPRequestHandler):
                         'public_url': pub})
         elif self.path.startswith('/bridge'):
             self._json(bridge_status())
+        elif self.path.startswith('/settings'):
+            cfg = load_cfg()
+            self._json({'default_reply': cfg.get('default_reply') or '',
+                        'auto_broadcast': bool(dev.auto_broadcast) if dev else bool(cfg.get('auto_broadcast'))})
         elif self.path.startswith('/broadcast'):
             self._json({'on': bool(dev.auto_broadcast) if dev else False,
                         'interval': BROADCAST_INTERVAL,
@@ -1676,6 +1985,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b)
 
     def do_POST(self):
+        global LAST_HTTP
+        LAST_HTTP = time.monotonic()
         p = self.path.split('?')[0]
         if p.startswith('/v1/'):
             if handle_openai(self, p):
@@ -1744,6 +2055,30 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             ok = dev.send_text(txt) if dev else False
             self._json({'ok': ok})
+        elif p == '/settings':
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
+            except Exception:
+                body = {}
+            cfg = load_cfg()
+            if 'default_reply' in body:
+                cfg['default_reply'] = str(body.get('default_reply') or '').strip()[:24]
+                save_cfg(cfg)
+                if dev:
+                    dev.cfg['default_reply'] = cfg['default_reply']
+                hub.push('status', text=('默认回复人已设为「%s」' % cfg['default_reply']) if cfg['default_reply'] else '已清除默认回复人')
+            self._json({'ok': True, 'default_reply': cfg.get('default_reply') or ''})
+        elif p == '/asr':
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
+            except Exception:
+                body = {}
+            url = str(body.get('url') or '').strip()
+            if not url.startswith('http'):
+                self._json({'ok': False, 'error': '缺少语音地址'})
+                return
+            text = dev.transcribe_url(url) if dev else ''
+            self._json({'ok': bool(text), 'text': text, 'error': '' if text else '转写失败（需设备已连接官方云）'})
         elif p == '/persona':
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
@@ -1797,7 +2132,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': '消息内容为空'})
                 return
             try:
-                conv_id, conv_name = resolve_conv(tok, conv)
+                if dev:
+                    conv_id, conv_name = dev._resolve_target(conv)
+                else:
+                    conv_id, conv_name = resolve_conv(tok, conv, default_reply=load_cfg().get('default_reply') or '')
+                if not conv_id:
+                    self._json({'ok': False, 'error': '没有可发送的会话'})
+                    return
                 r = bridge_call(tok, 'send', {'conversation': conv_id, 'text': text})
                 if r.get('ok'):
                     label = r.get('conversation', conv_name)
@@ -1897,7 +2238,30 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+IDLE_EXIT_SECONDS = 45  # 没有网页访问且不在通话时，空闲这么久自动退出进程
+
+
+def _idle_watchdog():
+    """按需运行：Live 页面开着时每 300ms 轮询一次 /events，空闲计时不断刷新；
+    页面关闭或离开 Live 后 IDLE_EXIT_SECONDS 秒无访问且不在通话/播报中，进程自动退出。"""
+    while True:
+        time.sleep(5)
+        if time.monotonic() - LAST_HTTP < IDLE_EXIT_SECONDS:
+            continue
+        if dev and (dev.call_mode or dev.stream_on or dev.broadcasting or dev.text_busy or dev.selftest_busy):
+            continue
+        try:
+            if dev:
+                dev.set_call(False)
+                dev.stop_audio()
+        except Exception:
+            pass
+        print('[赛博太白] 空闲超过 %d 秒且未在通话，自动退出语音服务' % IDLE_EXIT_SECONDS, flush=True)
+        os._exit(0)
+
+
 if __name__ == '__main__':
     start_device()
+    threading.Thread(target=_idle_watchdog, daemon=True).start()
     print('[赛博太白] 虚拟设备服务就绪 http://127.0.0.1:%d' % PORT, flush=True)
     ThreadingHTTPServer(('127.0.0.1', PORT), Handler).serve_forever()

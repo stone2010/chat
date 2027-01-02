@@ -211,3 +211,21 @@ textarea {
 .dark .dw-scope .dw-shadow-card {
   box-shadow: 0 20px 50px -24px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.2);
 }
+
+/* Live 页 OLED 滚动字幕（语音输入识别内容 / AI 输出内容） */
+@keyframes oledScroll {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-100%); }
+}
+.oled-ticker {
+  overflow: hidden;
+  white-space: nowrap;
+}
+.oled-ticker > span {
+  display: inline-block;
+  white-space: nowrap;
+  padding-left: 100%;
+  animation-name: oledScroll;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}

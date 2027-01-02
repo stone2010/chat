@@ -68,7 +68,7 @@ export interface GithubFriendsResult {
   unmatched: Array<{ github_id: number; login: string; avatar_url: string; html_url: string }>;
 }
 
-export type MessageType = 'text' | 'image' | 'file';
+export type MessageType = 'text' | 'image' | 'file' | 'audio';
 
 export interface MessageReactionSummary {
   emoji: string;
@@ -175,6 +175,7 @@ export function formatMessagePreview(m: {
   if (m.recalled) return '撤回了一条消息';
   if (m.msg_type === 'image') return '[图片]';
   if (m.msg_type === 'file') return `[文件] ${m.attachment_name || ''}`.trim();
+  if (m.msg_type === 'audio') return m.content ? `[语音] ${m.content}` : '[语音]';
   return m.content || '';
 }
 

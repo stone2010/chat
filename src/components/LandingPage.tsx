@@ -309,8 +309,8 @@ export const LandingPage: React.FC<Props> = ({ onEnterApp, appVersion }) => {
                       <div className="hidden w-[188px] shrink-0 flex-col border-r border-[#f0f0ee] bg-[#FCFCFB] p-3 sm:flex">
                         <div className="mb-3 flex items-center gap-2 px-2 text-[13px] font-semibold">消息</div>
                         {[
-                          { name: '公共大厅', sub: '陈默：实时互通的…', color: '#4D6BFE', active: true },
-                          { name: '林知夏', sub: '晚上一起吃饭？', color: '#7C6C87' },
+                          { name: '林知夏', sub: '晚上一起吃饭？', color: '#4D6BFE', active: true },
+                          { name: '陈默', sub: '新界面稿整理好了', color: '#7C6C87' },
                           { name: '极客小组', sub: '[图片] 新界面截图', color: '#5B8A72' },
                         ].map((c) => (
                           <div key={c.name} className={`mb-1 flex items-center gap-2 rounded-xl px-2 py-2 ${c.active ? 'bg-[#E8EEFD]' : ''}`}>
@@ -327,7 +327,7 @@ export const LandingPage: React.FC<Props> = ({ onEnterApp, appVersion }) => {
                       <div className="flex min-w-0 flex-1 flex-col">
                         <div className="flex items-center justify-between border-b border-[#f0f0ee] px-4 py-3">
                           <div>
-                            <div className="text-[13px] font-semibold text-[#1F1F1F]">公共大厅</div>
+                            <div className="text-[13px] font-semibold text-[#1F1F1F]">林知夏</div>
                             <div className="text-[10px] text-[#1e8e3e]">● 实时连接正常</div>
                           </div>
                           <span className="rounded-full bg-[#E6F4EA] px-2 py-0.5 text-[10px] font-medium text-[#137333]">邮箱已验证成员</span>

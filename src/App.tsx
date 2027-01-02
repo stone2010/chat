@@ -55,7 +55,7 @@ function useIsDesktop(breakpoint = 960): boolean {
 type Screen = 'loading' | 'onboarding' | 'setup' | 'auth' | 'main';
 const DRAFT_PREFIX = 'chat_draft_v1:';
 const PENDING_INVITE_KEY = 'chat_pending_invite_uid';
-const APP_VERSION = '1.6.3';
+const APP_VERSION = '1.7.0';
 
 function shouldShowLandingInitially(): boolean {
   if (typeof window === 'undefined') return false;
@@ -112,7 +112,7 @@ function readDraftsForUser(uid: string): Record<string, string> {
 }
 
 interface PromptConfig {
-  kind: 'remark' | 'groupName' | 'announcement';
+  kind: 'remark' | 'groupName' | 'announcement' | 'username';
   convId?: string;
   peerId?: string;
   title: string;
@@ -383,7 +383,6 @@ export function App() {
     setDrafts(userDrafts);
     setScreen('main');
     screenRef.current = 'main';
-    await b.ensureLobbyJoined?.();
     await Promise.all([refreshConversations(), refreshProfiles(true), refreshFriends()]);
   }, [refreshConversations, refreshProfiles, refreshFriends]);
 
@@ -860,17 +859,23 @@ export function App() {
     }
   };
 
-  const handleSendFile = async (file: File, kind: 'image' | 'file', replyToId?: string | null) => {
+  const handleSendFile = async (file: File, kind: 'image' | 'file' | 'audio', replyToId?: string | null, transcript?: string) => {
     if (!backend || !activeConvId) return;
     try {
-      const msg = await backend.sendAttachment(activeConvId, file, kind, replyToId);
+      const msg = await backend.sendAttachment(activeConvId, file, kind, replyToId, transcript);
       setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg].sort((a, b) => a.created_at.localeCompare(b.created_at))));
       scheduleConversationsRefresh();
-      showToast(kind === 'image' ? '图片已发送' : '文件已发送');
+      showToast(kind === 'image' ? '图片已发送' : kind === 'audio' ? '语音已发送' : '文件已发送');
     } catch (e: any) {
       showToast(e?.message || '文件发送失败');
       throw e;
     }
+  };
+
+  const handleSaveTranscript = async (msgId: string, text: string) => {
+    if (!backend?.setAudioTranscript) return;
+    await backend.setAudioTranscript(msgId, text);
+    setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, content: text.slice(0, 400) } : m)));
   };
 
   const handleRecallMessage = async (messageId: string) => {
@@ -918,6 +923,10 @@ export function App() {
 
   const handleOpenDirect = async (peerId: string) => {
     if (!backend) return;
+    if (backend.mode !== 'demo' && !friendData.friendIds.includes(peerId)) {
+      showToast('你们还不是好友，先加好友才能发消息');
+      return;
+    }
     try {
       const convId = await backend.openDirectChat(peerId);
       await refreshConversations();
@@ -926,6 +935,35 @@ export function App() {
       showToast(e?.message || '无法发起私聊');
     }
   };
+
+  const handleUpdateUsername = async (name: string) => {
+    if (!backend) return;
+    const next = name.trim().slice(0, 24);
+    if (!next) {
+      showToast('用户名不能为空');
+      return;
+    }
+    if (next === myProfile?.username) return;
+    try {
+      const updated = await backend.updateMyProfile({ username: next });
+      setMyProfile(updated);
+      await Promise.all([refreshProfiles(), refreshConversations()]);
+      showToast('用户名已修改');
+    } catch (e: any) {
+      showToast(e?.message || '修改用户名失败');
+    }
+  };
+
+  const searchUsersCb = useCallback((q: string) => {
+    const b = backendRef.current;
+    if (!b) return Promise.resolve([]);
+    if (b.searchUsers) return b.searchUsers(q);
+    const needle = q.trim().toLowerCase();
+    if (!needle) return Promise.resolve([]);
+    return Promise.resolve(
+      profiles.filter((p) => p.id !== b.getCurrentUserId() && (p.username.toLowerCase().includes(needle) || (p.bio || '').toLowerCase().includes(needle))),
+    );
+  }, [profiles]);
 
   const handleOpenConvMenu = useCallback((conv: ConversationItem, x: number, y: number) => {
     setConvMenu({ x, y, conv });
@@ -1096,7 +1134,7 @@ export function App() {
     document.title = totalUnread > 0 ? `(${totalUnread > 99 ? '99+' : totalUnread}) Chat` : 'Chat';
   }, [totalUnread, screen]);
 
-  // Desktop auto-open lobby / most relevant conversation
+  // 桌面端自动打开最相关的会话
   useEffect(() => {
     if (!desktopLayout || screen !== 'main' || tab === 'me' || tab === 'live' || activeConvId || conversations.length === 0) return;
     if (activeConvRef.current) return;
@@ -1207,7 +1245,6 @@ export function App() {
 
   const pendingFriendCount = friendData.incoming.filter((r) => r.status === 'pending').length;
   const isDesktop = desktopLayout;
-  const lobbyConv = displayedConversations.find((c) => c.type === 'group') || displayedConversations[0];
 
   const openUserProfile = (u: UserProfile | { id: string; username?: string; avatar_url?: string | null }) => {
     const fromList = profiles.find((p) => p.id === u.id);
@@ -1254,6 +1291,7 @@ export function App() {
       navigator.clipboard?.writeText(text).then(() => showToast('已复制')).catch(() => showToast('复制失败'));
     },
     onOpenImage: (url: string, name?: string) => setLightbox({ url, name }),
+    onSaveTranscript: handleSaveTranscript,
     onDraftChange: handleDraftSave,
     onToast: showToast,
     onOpenGroupDetail: () => setGroupDetailOpen(true),
@@ -1350,11 +1388,13 @@ export function App() {
         initialValue={promptCfg?.initial || ''}
         multiline={promptCfg?.multiline}
         maxLength={promptCfg?.maxLength || 40}
-        placeholder={promptCfg?.kind === 'remark' ? '输入备注名（留空恢复昵称）' : promptCfg?.kind === 'announcement' ? '输入群公告内容' : '请输入名称'}
+        placeholder={promptCfg?.kind === 'remark' ? '输入备注名（留空恢复昵称）' : promptCfg?.kind === 'announcement' ? '输入群公告内容' : promptCfg?.kind === 'username' ? '输入新的用户名' : '请输入名称'}
         onSubmit={async (val) => {
           try {
             if (!promptCfg) return;
-            if (promptCfg.kind === 'remark' && promptCfg.peerId) {
+            if (promptCfg.kind === 'username') {
+              await handleUpdateUsername(val);
+            } else if (promptCfg.kind === 'remark' && promptCfg.peerId) {
               await backend.setRemark(promptCfg.peerId, val);
               await refreshProfiles();
               await refreshConversations();
@@ -1468,10 +1508,15 @@ export function App() {
           onChangeTab={setTab}
           onSelectConversation={handleSelectConversation}
           onOpenDirect={handleOpenDirect}
-          onRetryLobby={async () => {
-            await backend.ensureLobbyJoined?.();
-            await refreshConversations();
-            if (lobbyConv) handleSelectConversation(lobbyConv.id);
+          onSearchUsers={searchUsersCb}
+          onUpdateUsername={() => {
+            setPromptCfg({
+              kind: 'username',
+              title: '修改用户名',
+              subtitle: '好友会看到你的新用户名（最多 24 字）',
+              initial: myProfile.username,
+              maxLength: 24,
+            });
           }}
           drafts={drafts}
           friendIds={friendData.friendIds}
@@ -1552,9 +1597,6 @@ export function App() {
               activeConvRef.current = null;
             }}
             isDesktop={false}
-            onSelectLobby={() => {
-              if (lobbyConv) handleSelectConversation(lobbyConv.id);
-            }}
             onOpenContacts={() => setTab('contacts')}
             hasMoreBefore={hasMoreBefore}
             onLoadOlder={handleLoadOlder}
@@ -1599,6 +1641,7 @@ export function App() {
                 pendingFriendCount={pendingFriendCount}
                 onOpenFriendRequests={() => setFriendReqOpen(true)}
                 onOpenUserProfile={openUserProfile}
+                onSearchUsers={searchUsersCb}
                 onAddFriend={async (pid) => {
                   try {
                     await backend.sendFriendRequest(pid, `我是${myProfile.username}`);

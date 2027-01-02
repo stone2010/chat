@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from './Icon';
+import { getStoredConfig, getSupabaseClient } from '../lib/supabaseClient';
 
 type FaceKey = 'idle' | 'listen' | 'think' | 'talk' | 'happy';
 
@@ -102,10 +103,27 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
   const [broadcastBusy, setBroadcastBusy] = useState(false);
   const [pairBusy, setPairBusy] = useState<'check' | 'reset' | null>(null);
   const [copied, setCopied] = useState(false);
+  const [cloudCode, setCloudCode] = useState('');
+  const [oledText, setOledText] = useState('');
+  const [oledKey, setOledKey] = useState(0);
+  const [defaultReply, setDefaultReply] = useState('');
+  const [replyDraft, setReplyDraft] = useState('');
+  const [replySaving, setReplySaving] = useState(false);
+  const [replyLoaded, setReplyLoaded] = useState(false);
 
   const seqRef = useRef(0);
   const instanceRef = useRef('');
   const broadcastLoadedRef = useRef(false);
+  const recRef = useRef(false);
+  useEffect(() => {
+    recRef.current = rec;
+  }, [rec]);
+
+  const showTicker = useCallback((text: string) => {
+    const t = String(text || '').trim();
+    setOledText(t);
+    setOledKey((k) => k + 1);
+  }, []);
 
   const applyEvents = useCallback((events: any[]) => {
     for (const e of events) {
@@ -114,7 +132,11 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
       if (e.kind === 'status') {
         setStatus(String(e.text || ''));
       } else if (e.kind === 'face') {
-        setFace(normalizeFace(e.face));
+        const f = normalizeFace(e.face);
+        setFace(f);
+        if (f === 'idle' || f === 'listen') {
+          setOledText('');
+        }
       } else if (e.kind === 'call') {
         setRec(!!e.on);
       } else if (e.kind === 'conn') {
@@ -130,9 +152,17 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
         }
       } else if (e.kind === 'broadcast') {
         setBroadcast(!!e.on);
+      } else if (e.kind === 'transcript') {
+        // 语音输入识别出的文字：OLED 滚动显示
+        showTicker(String(e.text || ''));
+      } else if (e.kind === 'chat' && e.who === 'AI') {
+        // AI 输出内容：OLED 滚动显示
+        showTicker(String(e.text || ''));
+      } else if (e.kind === 'vad' && e.on) {
+        showTicker('正在聆听…');
       }
     }
-  }, []);
+  }, [showTicker]);
 
   useEffect(() => {
     let stopped = false;
@@ -158,6 +188,15 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
           fetchJson(`${BASE}/broadcast`, {}, 2500)
             .then((r) => {
               if (!stopped && r && typeof r.on === 'boolean') setBroadcast(r.on);
+            })
+            .catch(() => undefined);
+          fetchJson(`${BASE}/settings`, {}, 2500)
+            .then((r) => {
+              if (stopped || !r) return;
+              const dr = typeof r.default_reply === 'string' ? r.default_reply : '';
+              setDefaultReply(dr);
+              setReplyDraft(dr);
+              setReplyLoaded(true);
             })
             .catch(() => undefined);
         }
@@ -188,6 +227,31 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
     };
   }, [retryNonce, applyEvents]);
 
+  // 云端配对码：虚拟设备未绑定时会把 xiaozhi 6 位配对码发布到 Supabase，
+  // 这样即使本地设备服务不可达（手机 / 别的电脑 / 预览环境），Live 页也能直接展示配对码。
+  useEffect(() => {
+    let stopped = false;
+    const load = async () => {
+      try {
+        const cfg = getStoredConfig();
+        if (!cfg) return;
+        const client = getSupabaseClient(cfg);
+        const { data, error } = await client.rpc('chat_live_pairing_code');
+        if (stopped || error) return;
+        const c = data && typeof data === 'object' && typeof (data as any).code === 'string' ? (data as any).code : '';
+        setCloudCode(c);
+      } catch {
+        // 网络异常时保留上次结果
+      }
+    };
+    load();
+    const t = window.setInterval(load, 20000);
+    return () => {
+      stopped = true;
+      window.clearInterval(t);
+    };
+  }, [retryNonce]);
+
   const post = useCallback(
     async (path: string, body: Record<string, unknown> = {}) =>
       fetchJson(
@@ -197,6 +261,41 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
       ),
     [],
   );
+
+  // 离开页面（切走 / 关闭标签）时立刻结束语音通话，避免后台一直占用麦克风
+  useEffect(() => {
+    const endCall = () => {
+      if (!recRef.current) return;
+      try {
+        fetch(`${BASE}/call/end`, { method: 'POST', keepalive: true, body: '{}', headers: { 'Content-Type': 'application/json' } });
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('pagehide', endCall);
+    window.addEventListener('beforeunload', endCall);
+    return () => {
+      window.removeEventListener('pagehide', endCall);
+      window.removeEventListener('beforeunload', endCall);
+      endCall();
+    };
+  }, []);
+
+  const saveDefaultReply = async () => {
+    if (!online || replySaving) return;
+    setReplySaving(true);
+    try {
+      const r = await post('/settings', { default_reply: replyDraft.trim().slice(0, 24) });
+      const dr = typeof r?.default_reply === 'string' ? r.default_reply : replyDraft.trim();
+      setDefaultReply(dr);
+      setReplyDraft(dr);
+      setStatus(dr ? `默认回复人已设为「${dr}」` : '已清除默认回复人');
+    } catch {
+      setStatus('保存默认回复人失败，请确认本地设备服务仍在运行');
+    } finally {
+      setReplySaving(false);
+    }
+  };
 
   const toggleCall = async () => {
     if (!online || !connected || paired === false || callBusy) return;
@@ -253,9 +352,10 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
   };
 
   const copyCode = async () => {
-    if (!code) return;
+    const c = code || cloudCode;
+    if (!c) return;
     try {
-      await navigator.clipboard.writeText(code);
+      await navigator.clipboard.writeText(c);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
@@ -264,6 +364,9 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
   };
 
   const needsPairing = paired === false;
+  const displayCode = code || cloudCode;
+  // 本地服务不可达时，只要云端有新鲜配对码，也直接展示配对引导
+  const showPairing = needsPairing || (online === false && !!cloudCode);
   const canTalk = online === true && connected && paired !== false;
   const pillLabel =
     online === null
@@ -327,15 +430,15 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
               <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-md-container text-md-tertiary">
                 <Icon name="mic" size={24} />
               </div>
-              <h2 className="mt-4 text-[16px] font-semibold text-md-on-surface">未检测到本地语音设备服务</h2>
+              <h2 className="mt-4 text-[16px] font-semibold text-md-on-surface">语音对话暂时不可用</h2>
               <p className="mt-2 text-[13px] leading-relaxed text-md-secondary">
-                Live 聊天使用这台电脑上的麦克风和语音链路。请先在电脑上启动虚拟设备服务：
+                说话、朗读需要在这台电脑上运行虚拟设备服务：
               </p>
               <pre className="mt-3 overflow-x-auto rounded-xl bg-md-container px-4 py-3 text-left font-mono text-[12px] text-md-on-surface">
                 python 赛博太白-虚拟设备.py
               </pre>
               <p className="mt-2 text-[12px] leading-relaxed text-md-tertiary">
-                启动后本页面会自动连接。如果是在手机或别的电脑上打开，请在运行该服务的电脑上打开本页面。
+                启动后本页面会自动连接。{showPairing ? '配对不受影响，可先用上面的 6 位配对码完成绑定。' : ''}
               </p>
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                 <button
@@ -349,10 +452,8 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
             </div>
           )}
 
-          {online === true && (
-            <>
-              {/* 配对引导：页面上直接给 6 位配对码，用户去 xiaozhi.me 官网输入即可 */}
-              {needsPairing && (
+          {/* 配对引导：页面上直接给 6 位配对码，用户去 xiaozhi.me 官网输入即可；本地服务离线时用云端同步的码 */}
+          {showPairing && (
                 <div className="w-full rounded-3xl border border-amber-500/30 bg-amber-500/[0.07] p-5">
                   <div className="flex items-center gap-2 text-[13px] font-semibold text-amber-700 dark:text-amber-300">
                     <Icon name="key" size={16} />
@@ -363,17 +464,22 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                       data-testid="live-pair-code"
                       className="rounded-xl border border-dashed border-amber-500 bg-white px-5 py-2.5 font-mono text-[34px] font-bold leading-none tracking-[0.18em] text-amber-700 dark:bg-black/20 dark:text-amber-300"
                     >
-                      {code || '······'}
+                      {displayCode || '······'}
                     </div>
                     <button
                       type="button"
                       onClick={copyCode}
-                      disabled={!code}
+                      disabled={!displayCode}
                       className="h-9 rounded-full border border-amber-500/50 px-3 text-[12px] font-medium text-amber-700 transition hover:bg-amber-500/10 disabled:opacity-50 dark:text-amber-300"
                     >
                       {copied ? '已复制' : '复制'}
                     </button>
                   </div>
+                  {online === false && !!cloudCode && !code && (
+                    <div className="mt-2 text-center text-[11px] text-amber-700/80 dark:text-amber-300/80">
+                      配对码已从云端同步 · 语音对话需在运行设备服务的电脑上进行
+                    </div>
+                  )}
                   <a
                     href={XIAOZHI_URL}
                     target="_blank"
@@ -392,7 +498,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                     <button
                       type="button"
                       onClick={recheckPair}
-                      disabled={pairBusy !== null}
+                      disabled={pairBusy !== null || online !== true}
                       className="inline-flex h-9 items-center rounded-full border border-amber-500/60 px-4 text-[12.5px] font-medium text-amber-700 transition hover:bg-amber-500/10 disabled:opacity-60 dark:text-amber-300"
                     >
                       {pairBusy === 'check' ? '检测中…' : '我已配对，重新检测'}
@@ -400,7 +506,7 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                     <button
                       type="button"
                       onClick={resetPair}
-                      disabled={pairBusy !== null}
+                      disabled={pairBusy !== null || online !== true}
                       className="inline-flex h-9 items-center rounded-full px-3 text-[12.5px] font-medium text-amber-700/80 underline-offset-2 transition hover:underline disabled:opacity-60 dark:text-amber-300/80"
                     >
                       {pairBusy === 'reset' ? '重置中…' : '重置配对码'}
@@ -409,16 +515,37 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                 </div>
               )}
 
+              {online === true && (
+                <>
               {/* OLED 表情面板 */}
               <div className="w-full max-w-[340px] rounded-[26px] border border-dw-border bg-md-surface p-5 shadow-[0_8px_24px_rgba(24,24,27,.05)]">
-                <div className="relative flex h-[170px] items-center justify-center overflow-hidden rounded-2xl bg-[#0C1116] shadow-[inset_0_0_40px_rgba(124,224,195,0.08)]">
+                <div className="relative flex h-[170px] flex-col items-center justify-center overflow-hidden rounded-2xl bg-[#0C1116] px-3 shadow-[inset_0_0_40px_rgba(124,224,195,0.08)]">
                   <svg
                     viewBox="0 0 120 92"
-                    className="h-[108px] w-[140px] drop-shadow-[0_0_7px_rgba(124,224,195,0.45)]"
+                    className={`${oledText ? 'h-[76px] w-[100px] -translate-y-1' : 'h-[108px] w-[140px]'} shrink-0 drop-shadow-[0_0_7px_rgba(124,224,195,0.45)] transition-all`}
                     aria-hidden="true"
                   >
                     {FACE_PATHS[face]}
                   </svg>
+                  {oledText && (
+                    <div
+                      data-testid="live-oled-ticker"
+                      className="oled-ticker absolute inset-x-0 bottom-[26px] h-[20px] text-[12px] leading-[20px] text-[#7CE0C3]"
+                    >
+                      <span
+                        key={oledKey}
+                        style={{
+                          paddingLeft: '100%',
+                          animationName: 'oledScroll',
+                          animationDuration: `${Math.max(4, Math.min(18, oledText.length * 0.32))}s`,
+                          animationTimingFunction: 'linear',
+                          animationIterationCount: 'infinite',
+                        }}
+                      >
+                        {oledText}
+                      </span>
+                    </div>
+                  )}
                   <div className="absolute bottom-2.5 left-0 right-0 text-center font-mono text-[9px] tracking-[0.12em] text-[#6EE7C8]">
                     {FACE_LABELS[face]}
                   </div>
@@ -456,6 +583,33 @@ export const LiveChat: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
                     }`}
                   />
                 </button>
+              </div>
+
+              {/* 默认回复人：没点名发给谁时，AI 默认发给这个人；留空则 AI 会先问发给谁 */}
+              <div className="w-full max-w-[340px] rounded-2xl border border-dw-border bg-md-surface px-4 py-3">
+                <div className="text-left text-[12.5px] font-medium text-md-on-surface">默认回复人</div>
+                <div className="mt-0.5 text-left text-[11px] leading-snug text-md-tertiary">
+                  填好友昵称：说「帮我发消息…」不指定对象时默认发给他；留空则 AI 会先问发给谁。刚读过谁的消息，说「帮我回复一下」就会回给谁。
+                </div>
+                <div className="mt-2 flex items-center gap-2">
+                  <input
+                    value={replyDraft}
+                    onChange={(e) => setReplyDraft(e.target.value)}
+                    maxLength={24}
+                    placeholder={replyLoaded ? '例如：Stone（留空表示不设置）' : '读取中…'}
+                    data-testid="live-default-reply-input"
+                    className="h-9 min-w-0 flex-1 rounded-xl border border-dw-border bg-md-bg px-3 text-[12.5px] text-md-on-surface outline-none focus:border-brand-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={saveDefaultReply}
+                    disabled={replySaving || replyDraft.trim() === defaultReply}
+                    data-testid="live-default-reply-save"
+                    className="h-9 shrink-0 rounded-full bg-brand-500 px-4 text-[12.5px] font-medium text-white transition hover:bg-brand-600 disabled:opacity-50"
+                  >
+                    {replySaving ? '保存中…' : '保存'}
+                  </button>
+                </div>
               </div>
 
               {/* 唯一主按键：开始 / 停止语音 */}

@@ -76,6 +76,8 @@ import mark_email_read from "@material-symbols/svg-400/rounded/mark_email_read.s
 import lock_reset from "@material-symbols/svg-400/rounded/lock_reset.svg?raw";
 import contact_mail from "@material-symbols/svg-400/rounded/contact_mail.svg?raw";
 import mic from "@material-symbols/svg-400/rounded/mic.svg?raw";
+import graphic_eq from "@material-symbols/svg-400/rounded/graphic_eq.svg?raw";
+import stop_circle from "@material-symbols/svg-400/rounded/stop_circle.svg?raw";
 
 const RAW_MAP = {
   chat_bubble,
@@ -144,6 +146,8 @@ const RAW_MAP = {
   lock_reset,
   contact_mail,
   mic,
+  graphic_eq,
+  stop_circle,
 } as const;
 
 const FILL_MAP: Partial<Record<IconName, string>> = {

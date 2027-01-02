@@ -67,6 +67,7 @@ export interface ChatBackend {
   openDirectChat(peerId: string): Promise<string>;
   listProfiles(forceRefresh?: boolean): Promise<UserProfile[]>;
   ensureLobbyJoined?(): Promise<void>;
+  searchUsers?(query: string): Promise<UserProfile[]>;
   listConversationMembers?(conversationId: string): Promise<UserProfile[]>;
 
   // 备注与好友
@@ -91,7 +92,9 @@ export interface ChatBackend {
   toggleReaction(messageId: string, emoji: string): Promise<void>;
   loadReactions(conversationId: string): Promise<Array<{ message_id: string; user_id: string; emoji: string }>>;
   loadReactionsByIds?(messageIds: string[]): Promise<Array<{ message_id: string; user_id: string; emoji: string }>>;
-  sendAttachment(conversationId: string, file: File, kind: 'image' | 'file', replyToId?: string | null): Promise<MessageItem>;
+  sendAttachment(conversationId: string, file: File, kind: 'image' | 'file' | 'audio', replyToId?: string | null, transcript?: string): Promise<MessageItem>;
+  /** 为语音消息补写转写文字（原消息 content 为空时） */
+  setAudioTranscript?(messageId: string, text: string): Promise<void>;
   uploadAvatar(file: File): Promise<string>;
   changePassword(newPassword: string): Promise<void>;
   searchMessages(query: string): Promise<MessageItem[]>;
@@ -344,7 +347,6 @@ export class SupabaseBackend implements ChatBackend {
       { onConflict: 'id', ignoreDuplicates: true },
     );
     if (error) console.warn('ensureMyProfileExists', error.message);
-    await this.client.rpc('chat_join_lobby').then(() => undefined, () => undefined);
   }
 
   async signOut(): Promise<void> {
@@ -382,7 +384,6 @@ export class SupabaseBackend implements ChatBackend {
       avatar_url: (user?.user_metadata?.avatar_url as string | undefined) || null,
     };
     await this.client.from('chat_profiles').upsert(fallback, { onConflict: 'id' });
-    await this.client.rpc('chat_join_lobby').then(() => undefined, () => undefined);
     return fallback;
   }
 
@@ -630,11 +631,19 @@ export class SupabaseBackend implements ChatBackend {
   }
 
   async ensureLobbyJoined(): Promise<void> {
-    try {
-      await this.client.rpc('chat_join_lobby');
-    } catch {
-      // best-effort idempotent join
+    // 公共大厅已下线（v1.7.0）：保留空实现以兼容旧调用点
+  }
+
+  async searchUsers(query: string): Promise<UserProfile[]> {
+    const cleaned = query.trim().slice(0, 32);
+    if (!cleaned) return [];
+    const { data, error } = await this.client.rpc('chat_search_users', { search_q: cleaned });
+    if (error) throw new Error(error.message);
+    const rows = (Array.isArray(data) ? data : []) as UserProfile[];
+    for (const p of rows) {
+      if (p && p.id) this.profilesCache.set(p.id, { ...this.profilesCache.get(p.id), ...p });
     }
+    return rows.map((p) => ({ ...p, remark: this.remarksCache[p.id] || null }));
   }
 
   async listConversationMembers(conversationId: string): Promise<UserProfile[]> {
@@ -679,19 +688,7 @@ export class SupabaseBackend implements ChatBackend {
       }>;
     };
     let rows = await fetchRpc();
-    if (rows.length === 0) {
-      // 仅当用户确实没有任何群成员关系时（如新注册账号）补加公共大厅并重试一次
-      const { data: mCheck } = await this.client
-        .from('chat_conversation_members')
-        .select('conversation_id')
-        .eq('user_id', this.userId || '')
-        .limit(1);
-      if (!mCheck || mCheck.length === 0) {
-        await this.ensureLobbyJoined();
-        rows = await fetchRpc();
-      }
-      if (rows.length === 0) return [];
-    }
+    if (rows.length === 0) return [];
 
     // 资料缓存已有则直接用缓存；只在出现未缓存的对方/发送者资料时才补拉一次全量资料
     let needRefreshProfiles = this.profilesCache.size === 0;
@@ -977,7 +974,7 @@ export class SupabaseBackend implements ChatBackend {
     };
   }
 
-  async sendAttachment(conversationId: string, file: File, kind: 'image' | 'file', replyToId?: string | null): Promise<MessageItem> {
+  async sendAttachment(conversationId: string, file: File, kind: 'image' | 'file' | 'audio', replyToId?: string | null, transcript?: string): Promise<MessageItem> {
     const uid = await this.ensureUser();
     if (file.size > 50 * 1024 * 1024) throw new Error('文件大小不能超过 50MB');
     if (!this.profilesCache.has(uid)) await this.refreshProfiles();
@@ -1007,7 +1004,7 @@ export class SupabaseBackend implements ChatBackend {
       {
         conversation_id: conversationId,
         sender_id: uid,
-        content: kind === 'file' ? file.name : '',
+        content: kind === 'file' ? file.name : kind === 'audio' ? (transcript || '').trim().slice(0, 400) : '',
         msg_type: kind,
         attachment_url: url,
         attachment_name: file.name,
@@ -1016,6 +1013,12 @@ export class SupabaseBackend implements ChatBackend {
       },
       { reply_to: replyPreview },
     );
+  }
+
+  async setAudioTranscript(messageId: string, text: string): Promise<void> {
+    await this.ensureUser();
+    const { error } = await this.client.rpc('chat_set_audio_transcript', { p_message_id: messageId, p_text: text.slice(0, 400) });
+    if (error) throw new Error(error.message);
   }
 
   async recallMessage(messageId: string): Promise<void> {
@@ -1448,18 +1451,31 @@ export class DemoBackend implements ChatBackend {
       me,
       profiles,
       conversations: [
-        { id: 'demo-lobby', type: 'group', name: '公共大厅', avatarColor: '#0B57D0', memberIds: profiles.map((p) => p.id) },
         { id: 'demo-direct-lin', type: 'direct', name: '林知夏', avatarColor: '#7C3AED', peerId: 'demo-lin', memberIds: ['demo-me', 'demo-lin'] },
         { id: 'demo-direct-chen', type: 'direct', name: '陈默', avatarColor: '#059669', peerId: 'demo-chen', memberIds: ['demo-me', 'demo-chen'] },
       ],
       messages: [
-        mkMsg('demo-lobby', 'demo-lin', '欢迎来到公共大厅，这里可以和大家一起聊。', 65),
-        mkMsg('demo-lobby', 'demo-chen', '网页和安卓端都支持消息撤回、回复、图片文件和好友备注。', 58),
         mkMsg('demo-direct-lin', 'demo-lin', '晚上好，新的界面稿我整理好了，你有空看看。', 30),
       ],
-      lastRead: { 'demo-lobby': new Date(now - 50 * 60000).toISOString() },
+      lastRead: { 'demo-direct-lin': new Date(now - 50 * 60000).toISOString() },
       remarks: {},
       friendRequests: [
+        {
+          id: 'demo-fr-0a',
+          requester_id: 'demo-me',
+          addressee_id: 'demo-lin',
+          verify_msg: '我是我',
+          status: 'accepted',
+          created_at: new Date(now - 5 * 24 * 60 * 60000).toISOString(),
+        },
+        {
+          id: 'demo-fr-0b',
+          requester_id: 'demo-me',
+          addressee_id: 'demo-chen',
+          verify_msg: '我是我',
+          status: 'accepted',
+          created_at: new Date(now - 4 * 24 * 60 * 60000).toISOString(),
+        },
         {
           id: 'demo-fr-1',
           requester_id: 'demo-su',
@@ -1674,7 +1690,7 @@ export class DemoBackend implements ChatBackend {
           updatedAt: last?.created_at || new Date(0).toISOString(),
         };
       })
-      .filter((c) => !(c.clearedAt && !c.lastMessage && c.id !== 'demo-lobby'))
+      .filter((c) => !(c.clearedAt && !c.lastMessage))
       .sort((a, b) => {
         if (!!b.pinned !== !!a.pinned) return Number(!!b.pinned) - Number(!!a.pinned);
         return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
@@ -1769,13 +1785,13 @@ export class DemoBackend implements ChatBackend {
     return msg;
   }
 
-  async sendAttachment(conversationId: string, file: File, kind: 'image' | 'file', replyToId?: string | null): Promise<MessageItem> {
-    const dataUrl = kind === 'image' ? await readFileDataUrl(file) : URL.createObjectURL(file);
+  async sendAttachment(conversationId: string, file: File, kind: 'image' | 'file' | 'audio', replyToId?: string | null, transcript?: string): Promise<MessageItem> {
+    const dataUrl = kind === 'file' ? URL.createObjectURL(file) : await readFileDataUrl(file);
     const msg: MessageItem = {
       id: `m-${Date.now()}`,
       conversation_id: conversationId,
       sender_id: this.state.me.id,
-      content: kind === 'file' ? file.name : '',
+      content: kind === 'file' ? file.name : kind === 'audio' ? (transcript || '').trim().slice(0, 400) : '',
       msg_type: kind,
       attachment_url: dataUrl,
       attachment_name: file.name,
@@ -1790,6 +1806,23 @@ export class DemoBackend implements ChatBackend {
     this.state.lastRead[conversationId] = new Date().toISOString();
     this.save();
     return msg;
+  }
+
+  async setAudioTranscript(messageId: string, text: string): Promise<void> {
+    const m = this.state.messages.find((x) => x.id === messageId);
+    if (!m) return;
+    m.content = text.slice(0, 400);
+    this.save();
+    this.listeners.forEach((l) => l.onMessageUpdate?.({ ...m, sender_name: this.nameOf(m.sender_id) }));
+  }
+
+  async searchUsers(query: string): Promise<UserProfile[]> {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    return this.state.profiles
+      .filter((p) => p.id !== this.state.me.id && (p.username.toLowerCase().includes(q) || (p.bio || '').toLowerCase().includes(q)))
+      .slice(0, 20)
+      .map((p) => ({ ...p, remark: this.state.remarks?.[p.id] || null }));
   }
 
   async uploadAvatar(file: File): Promise<string> {
@@ -1896,6 +1929,11 @@ export class DemoBackend implements ChatBackend {
     if (existing) return existing.id;
     const peer = this.state.profiles.find((p) => p.id === peerId);
     if (!peer) throw new Error('用户不存在');
+    const uid = this.state.me.id;
+    const isFriend = (this.state.friendRequests || []).some(
+      (r) => r.status === 'accepted' && ((r.requester_id === uid && r.addressee_id === peerId) || (r.addressee_id === uid && r.requester_id === peerId)),
+    );
+    if (!isFriend) throw new Error('你们还不是好友，请先发送好友申请并等待对方同意');
     const id = `demo-direct-${peerId}`;
     this.state.conversations.push({ id, type: 'direct', name: peer.username, avatarColor: peer.avatar_color, peerId, memberIds: [this.state.me.id, peerId] });
     this.save();
@@ -1937,7 +1975,7 @@ export class DemoBackend implements ChatBackend {
 
   async leaveGroup(conversationId: string): Promise<void> {
     const c = this.state.conversations.find((x) => x.id === conversationId);
-    if (!c || c.id === 'demo-lobby') return;
+    if (!c) return;
     if (c.ownerId === this.state.me.id) {
       this.state.conversations = this.state.conversations.filter((x) => x.id !== conversationId);
       this.state.messages = this.state.messages.filter((m) => m.conversation_id !== conversationId);
@@ -1950,7 +1988,7 @@ export class DemoBackend implements ChatBackend {
 
   async removeGroupMember(conversationId: string, targetUserId: string): Promise<void> {
     const c = this.state.conversations.find((x) => x.id === conversationId);
-    if (!c || c.id === 'demo-lobby' || c.ownerId !== this.state.me.id) return;
+    if (!c || c.ownerId !== this.state.me.id) return;
     c.memberIds = c.memberIds.filter((id) => id !== targetUserId);
     this.save();
     this.listeners.forEach((l) => l.onGroupEvent?.());
