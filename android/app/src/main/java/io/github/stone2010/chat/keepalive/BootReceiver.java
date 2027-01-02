@@ -18,7 +18,7 @@ public class BootReceiver extends BroadcastReceiver {
             || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
             || "android.intent.action.QUICKBOOT_POWERON".equals(action)) {
             SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            if (!prefs.getBoolean(KEY_ENABLED, false)) return;
+            if (!prefs.getBoolean(KEY_ENABLED, true)) return;
             try {
                 Intent serviceIntent = new Intent(context, ChatKeepAliveService.class);
                 ContextCompat.startForegroundService(context, serviceIntent);

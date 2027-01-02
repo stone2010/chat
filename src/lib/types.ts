@@ -164,6 +164,8 @@ export interface KeepAliveStatus {
   brand: string;
   sdkInt: number;
   autostartSupported: boolean;
+  autostartRequired?: boolean;
+  autostartConfirmed?: boolean;
 }
 
 export function formatMessagePreview(m: {

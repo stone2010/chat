@@ -62,6 +62,7 @@ import description from '@material-symbols/svg-400/rounded/description.svg?raw';
 import lock from '@material-symbols/svg-400/rounded/lock.svg?raw';
 import tag from '@material-symbols/svg-400/rounded/tag.svg?raw';
 import refresh from '@material-symbols/svg-400/rounded/refresh.svg?raw';
+import warning from '@material-symbols/svg-400/rounded/warning.svg?raw';
 
 
 import mail from "@material-symbols/svg-400/rounded/mail.svg?raw";
@@ -137,6 +138,7 @@ const RAW_MAP = {
   lock,
   tag,
   refresh,
+  warning,
   mail,
   verified,
   key,

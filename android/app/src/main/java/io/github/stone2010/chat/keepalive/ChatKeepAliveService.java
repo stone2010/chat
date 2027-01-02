@@ -8,6 +8,9 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
@@ -18,10 +21,12 @@ import io.github.stone2010.chat.R;
 
 public class ChatKeepAliveService extends Service {
     public static final String CHANNEL_SERVICE = "chat_service";
-    public static final String CHANNEL_MESSAGES = "chat_messages";
+    /** 升级渠道 ID，避免旧版本/用户误设的低优先级或免打扰设置导致不弹横幅、无角标 */
+    public static final String CHANNEL_MESSAGES = "chat_messages_v2";
     public static final int NOTIFICATION_ID = 1001;
 
     public static volatile boolean isRunning = false;
+    public static volatile boolean isAppInForeground = false;
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -36,7 +41,7 @@ public class ChatKeepAliveService extends Service {
             "后台连接保活",
             NotificationManager.IMPORTANCE_MIN
         );
-        serviceChannel.setDescription("用于保持后台实时消息连接的前台服务通知（默认静音、低存在感）");
+        serviceChannel.setDescription("用于保持后台实时消息连接的前台服务通知（默认静音、不显示角标）");
         serviceChannel.setShowBadge(false);
         serviceChannel.enableLights(false);
         serviceChannel.enableVibration(false);
@@ -47,11 +52,19 @@ public class ChatKeepAliveService extends Service {
             "新消息提醒",
             NotificationManager.IMPORTANCE_HIGH
         );
-        msgChannel.setDescription("好友或群聊发来新消息时的横幅与铃声提醒");
+        msgChannel.setDescription("好友或群聊新消息横幅、铃声、震动提醒与桌面红点角标");
         msgChannel.enableLights(true);
         msgChannel.setLightColor(Color.parseColor("#2E52FF"));
         msgChannel.enableVibration(true);
+        msgChannel.setVibrationPattern(new long[] {0, 220, 120, 220});
         msgChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        msgChannel.setShowBadge(true);
+        Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        AudioAttributes audioAttr = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build();
+        msgChannel.setSound(soundUri, audioAttr);
         nm.createNotificationChannel(msgChannel);
     }
 
@@ -62,6 +75,7 @@ public class ChatKeepAliveService extends Service {
         acquireLocks();
         startForegroundCompat();
         isRunning = true;
+        NativeMessageNotifier.startPoller(this);
     }
 
     private void acquireLocks() {
@@ -70,7 +84,7 @@ public class ChatKeepAliveService extends Service {
             if (pm != null && (wakeLock == null || !wakeLock.isHeld())) {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "chat:keepalive");
                 wakeLock.setReferenceCounted(false);
-                wakeLock.acquire();
+                wakeLock.acquire(12 * 60 * 60 * 1000L);
             }
         } catch (Exception ignored) {
         }
@@ -106,7 +120,6 @@ public class ChatKeepAliveService extends Service {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build();
 
-        // Manifest declares foregroundServiceType="remoteMessaging" (Android 14 messaging type)
         startForeground(NOTIFICATION_ID, notification);
     }
 
@@ -114,17 +127,18 @@ public class ChatKeepAliveService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         isRunning = true;
         acquireLocks();
-        // Ensure foreground state on sticky restart
         try {
             startForegroundCompat();
         } catch (Exception ignored) {
         }
+        NativeMessageNotifier.startPoller(this);
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
         isRunning = false;
+        NativeMessageNotifier.stopPoller();
         releaseLocks();
         super.onDestroy();
     }

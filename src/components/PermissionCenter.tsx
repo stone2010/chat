@@ -10,6 +10,7 @@ import {
   openNotificationSettings,
   requestBatteryOptimizationExemption,
   requestNotificationPermission,
+  setAutostartConfirmed,
   setKeepAliveEnabled,
 } from '../lib/keepAlive';
 import { Icon } from './Icon';
@@ -143,16 +144,50 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
           <>
             <Row
               title="自启动权限"
-              desc={autostartHint(status?.manufacturer || '', status?.brand || '')}
-              right={<ActionButton label="去设置" outlined onClick={openAutoStart} />}
+              desc={
+                status?.autostartConfirmed
+                  ? '已确认开启（如需修改可点右侧重新设置）'
+                  : autostartHint(status?.manufacturer || '', status?.brand || '')
+              }
+              right={
+                status?.autostartConfirmed ? (
+                  <div className="flex items-center gap-2">
+                    <span className="flex items-center gap-1 text-[13px] font-medium text-md-primary">
+                      <Icon name="check_circle" size={17} filled />
+                      已开启
+                    </span>
+                    <ActionButton label="重设" outlined onClick={openAutoStart} />
+                  </div>
+                ) : (
+                  <ActionButton label="去开启" onClick={openAutoStart} />
+                )
+              }
               onClick={openAutoStart}
             />
-            {showAutoGuide && (
+            {showAutoGuide && !status?.autostartConfirmed && (
               <div className="mx-4 mb-3 rounded-2xl bg-md-sel px-4 py-3 text-[12px] leading-relaxed text-md-on-sel">
-                已为你打开系统页面，手动打开开关后返回这里即可。部分机型还需将省电策略设为「无限制」。
-                <button onClick={openAppDetailsSettings} className="ml-2 font-medium underline underline-offset-2">
-                  应用详情
-                </button>
+                <div>已在系统页面中打开「Chat」的自启动开关后，点击下方确认（未开启则每次打开 App 都会红色警告）：</div>
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={async () => {
+                      const s = await setAutostartConfirmed(true);
+                      if (s) {
+                        setStatus(s);
+                        onStatusChange?.(s);
+                      }
+                      showTip('已记录自启动权限为已开启');
+                    }}
+                    className="rounded-full bg-md-primary-bg px-4 py-1.5 text-[12px] font-medium text-md-on-primary"
+                  >
+                    我已开启自启动
+                  </button>
+                  <button onClick={openAutoStart} className="font-medium underline underline-offset-2">
+                    再去设置一次
+                  </button>
+                  <button onClick={openAppDetailsSettings} className="font-medium underline underline-offset-2">
+                    应用详情
+                  </button>
+                </div>
               </div>
             )}
           </>

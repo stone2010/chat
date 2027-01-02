@@ -11,6 +11,12 @@ import {
   ensureNotificationChannels,
   isNativeAndroid,
   notifyNewMessage,
+  syncNativeAuthFromBackend,
+  restoreAuthFromNative,
+  setNativeBadgeCount,
+  markNativeConversationRead,
+  clearNativeAuthAndNotifications,
+  setKeepAliveEnabled,
 } from './lib/keepAlive';
 import { OnboardingPage, ONBOARDING_KEY } from './pages/OnboardingPage';
 import { SupabaseSetupPage } from './pages/SupabaseSetupPage';
@@ -414,6 +420,7 @@ export function App() {
     setActiveConvId(convId);
     setTab('chats');
     markReadLocally(convId);
+    markNativeConversationRead(convId, convsRef.current.reduce((acc, c) => acc + (c.id === convId || c.muted ? 0 : c.unreadCount), 0));
     await loadActiveMessages(convId, true);
     await refreshConversations();
   }, [refreshConversations, markReadLocally, loadActiveMessages]);
@@ -435,6 +442,18 @@ export function App() {
     setDrafts(userDrafts);
     setScreen('main');
     screenRef.current = 'main';
+    if (isNativeAndroid && b.mode === 'supabase' && (b as SupabaseBackend).client) {
+      const client = (b as SupabaseBackend).client;
+      restoreAuthFromNative(client)
+        .catch(() => undefined)
+        .finally(() => syncNativeAuthFromBackend(b).catch(() => undefined));
+      try {
+        if (localStorage.getItem('chat_ka_default_v180') !== '1') {
+          localStorage.setItem('chat_ka_default_v180', '1');
+          setKeepAliveEnabled(true).catch(() => undefined);
+        }
+      } catch { /* ignore */ }
+    }
     await Promise.all([refreshConversations(), refreshProfiles(true), refreshFriends()]);
   }, [refreshConversations, refreshProfiles, refreshFriends]);
 
@@ -588,7 +607,7 @@ export function App() {
         const muted = !!conv?.muted;
         if (msg.sender_id !== myId && !muted && (document.hidden || msg.conversation_id !== activeConvRef.current)) {
           const title = conv && conv.type === 'group' ? `${msg.sender_name || '好友'} · ${conv.name}` : `${msg.sender_name || '好友'} · Chat`;
-          notifyNewMessage(title, formatMessagePreview(msg) || '[消息]', msg.conversation_id).catch(() => undefined);
+          notifyNewMessage(title, formatMessagePreview(msg) || '[消息]', msg.conversation_id, { createdAtIso: msg.created_at }).catch(() => undefined);
         }
         scheduleConversationsRefresh();
       },
@@ -753,6 +772,20 @@ export function App() {
     };
   }, [screen, refreshConversations, refreshFriends, syncIncremental]);
 
+  // 原生后台服务凭证同步：token 刷新/重新登录时同步给原生轮询器；退出登录清空原生凭证与角标
+  useEffect(() => {
+    if (!isNativeAndroid || !backend || backend.mode !== 'supabase' || screen !== 'main') return;
+    const client = (backend as SupabaseBackend).client;
+    const sub = client.auth.onAuthStateChange((event) => {
+      if (event === 'TOKEN_REFRESHED' || event === 'SIGNED_IN' || event === 'USER_UPDATED') {
+        syncNativeAuthFromBackend(backend).catch(() => undefined);
+      } else if (event === 'SIGNED_OUT') {
+        clearNativeAuthAndNotifications().catch(() => undefined);
+      }
+    });
+    return () => sub.data.subscription.unsubscribe();
+  }, [backend, screen]);
+
   // Notification taps
   useEffect(() => {
     const handler = (e: Event) => {
@@ -805,6 +838,7 @@ export function App() {
     activeConvRef.current = id;
     setTab('chats');
     markReadLocally(id);
+    markNativeConversationRead(id, convsRef.current.reduce((acc, c) => acc + (c.id === id || c.muted ? 0 : c.unreadCount), 0));
     setMessages([]);
     setHasMoreBefore(false);
     if (!backend) return;
@@ -1137,6 +1171,7 @@ export function App() {
     setMyProfile(null);
     setFriendData({ incoming: [], outgoing: [], friendIds: [] });
     setProfileCardUser(null);
+    clearNativeAuthAndNotifications().catch(() => undefined);
     setScreen('auth');
   };
 
@@ -1187,6 +1222,7 @@ export function App() {
       return;
     }
     document.title = totalUnread > 0 ? `(${totalUnread > 99 ? '99+' : totalUnread}) Chat` : 'Chat';
+    if (isNativeAndroid) setNativeBadgeCount(totalUnread);
   }, [totalUnread, screen]);
 
   // 桌面端自动打开最相关的会话
@@ -1334,6 +1370,7 @@ export function App() {
     onChangePassword: backend.mode === 'demo' ? undefined : () => setPasswordOpen(true),
     onToast: showToast,
     onOpenDirect: handleOpenDirect,
+    appVersion: APP_VERSION,
   };
 
   // 各端共用的回调集合

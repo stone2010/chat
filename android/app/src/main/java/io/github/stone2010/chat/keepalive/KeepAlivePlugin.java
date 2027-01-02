@@ -11,8 +11,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
-import androidx.core.app.NotificationCompat;
-import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -20,16 +18,212 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import io.github.stone2010.chat.MainActivity;
-import io.github.stone2010.chat.R;
 import java.util.ArrayList;
 import java.util.List;
 
 @CapacitorPlugin(name = "KeepAlive")
 public class KeepAlivePlugin extends Plugin {
+    private static volatile KeepAlivePlugin instance;
+
+    @Override
+    public void load() {
+        super.load();
+        instance = this;
+    }
+
+    public static void emitNotificationTap(String convId) {
+        KeepAlivePlugin p = instance;
+        if (p != null && convId != null) {
+            JSObject data = new JSObject();
+            data.put("conversationId", convId);
+            p.notifyListeners("notificationTap", data, false);
+        }
+    }
 
     @PluginMethod
     public void getStatus(PluginCall call) {
         call.resolve(buildStatus());
+    }
+
+    @PluginMethod
+    public void setAutostartConfirmed(PluginCall call) {
+        boolean confirmed = Boolean.TRUE.equals(call.getBoolean("confirmed", false));
+        prefs(getContext()).edit().putBoolean("autostart_user_confirmed", confirmed).apply();
+        call.resolve(buildStatus());
+    }
+
+    @PluginMethod
+    public void syncAuth(PluginCall call) {
+        Context ctx = getContext();
+        String url = call.getString("url", "");
+        String anonKey = call.getString("anonKey", "");
+        String accessToken = call.getString("accessToken", "");
+        String refreshToken = call.getString("refreshToken", "");
+        String userId = call.getString("userId", "");
+        double expiresAt = call.getDouble("expiresAt", 0d);
+        prefs(ctx).edit()
+            .putString("auth_url", url)
+            .putString("auth_anon_key", anonKey)
+            .putString("auth_access_token", accessToken)
+            .putString("auth_refresh_token", refreshToken)
+            .putString("auth_user_id", userId)
+            .putLong("auth_expires_at", (long) expiresAt)
+            .putLong("auth_updated_at", System.currentTimeMillis())
+            .apply();
+
+        if (prefs(ctx).getBoolean(BootReceiver.KEY_ENABLED, true)) {
+            try {
+                Intent serviceIntent = new Intent(ctx, ChatKeepAliveService.class);
+                ContextCompat.startForegroundService(ctx, serviceIntent);
+            } catch (Exception ignored) {}
+            NativeMessageNotifier.triggerPollNow(ctx);
+        }
+        call.resolve(buildStatus());
+    }
+
+    @PluginMethod
+    public void getLatestAuth(PluginCall call) {
+        SharedPreferences p = prefs(getContext());
+        JSObject obj = new JSObject();
+        obj.put("accessToken", p.getString("auth_access_token", ""));
+        obj.put("refreshToken", p.getString("auth_refresh_token", ""));
+        obj.put("expiresAt", p.getLong("auth_expires_at", 0L));
+        obj.put("updatedAt", p.getLong("auth_updated_at", 0L));
+        obj.put("userId", p.getString("auth_user_id", ""));
+        call.resolve(obj);
+    }
+
+    @PluginMethod
+    public void clearAuth(PluginCall call) {
+        Context ctx = getContext();
+        prefs(ctx).edit()
+            .remove("auth_access_token")
+            .remove("auth_refresh_token")
+            .remove("auth_user_id")
+            .remove("auth_expires_at")
+            .apply();
+        NativeMessageNotifier.clearAllNotifications(ctx);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setBadgeCount(PluginCall call) {
+        int count = call.getInt("count", 0);
+        BadgeHelper.setBadge(getContext(), count);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void markConversationRead(PluginCall call) {
+        String convId = call.getString("conversationId", "");
+        int remaining = call.getInt("remainingUnread", 0);
+        NativeMessageNotifier.cancelConversationNotification(getContext(), convId, remaining);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void getLaunchConversation(PluginCall call) {
+        String convId = MainActivity.consumePendingConvId();
+        JSObject obj = new JSObject();
+        obj.put("conversationId", convId != null ? convId : "");
+        call.resolve(obj);
+    }
+
+    @PluginMethod
+    public void openNotificationChannelSettings(PluginCall call) {
+        String channelId = call.getString("channelId", ChatKeepAliveService.CHANNEL_MESSAGES);
+        Context ctx = getContext();
+        try {
+            Intent intent;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                intent = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS);
+                intent.putExtra(Settings.EXTRA_APP_PACKAGE, ctx.getPackageName());
+                intent.putExtra(Settings.EXTRA_CHANNEL_ID, channelId);
+            } else {
+                intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.getPackageName()));
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            call.resolve();
+        } catch (Exception e) {
+            openNotificationSettings(call);
+        }
+    }
+
+    @PluginMethod
+    public void prefetchUpdate(PluginCall call) {
+        Context ctx = getContext();
+        String url = call.getString("url", "https://stone2010.github.io/chat/Chat.apk");
+        String version = call.getString("version", "");
+        JSObject ret = new JSObject();
+        try {
+            ApkInstaller.prefetch(ctx, url, version);
+            ret.put("ok", true);
+        } catch (Exception e) {
+            ret.put("ok", false);
+        }
+        ret.put("state", buildDownloadState(ctx));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void startSeamlessUpdate(PluginCall call) {
+        Context ctx = getContext();
+        String url = call.getString("url", "https://stone2010.github.io/chat/Chat.apk");
+        String version = call.getString("version", "");
+        try {
+            ApkInstaller.startSeamless(ctx, url, version);
+            JSObject ret = buildDownloadState(ctx);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("启动无感更新失败: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void getUpdateDownloadState(PluginCall call) {
+        call.resolve(buildDownloadState(getContext()));
+    }
+
+    private JSObject buildDownloadState(Context ctx) {
+        String state = ApkInstaller.refreshState(ctx);
+        JSObject obj = new JSObject();
+        obj.put("state", state);
+        obj.put("progress", "ready".equals(state) ? 100 : ApkInstaller.getProgressPercent(ctx));
+        obj.put("needPermission", !ApkInstaller.canInstallPackages(ctx));
+        obj.put("autoInstall", prefs(ctx).getBoolean("apk_auto_install", false));
+        obj.put("version", prefs(ctx).getString("apk_target_version", ""));
+        return obj;
+    }
+
+    @PluginMethod
+    public void downloadAndInstall(PluginCall call) {
+        Context ctx = getContext();
+        String url = call.getString("url", "https://stone2010.github.io/chat/Chat.apk");
+        JSObject ret = new JSObject();
+        if (!ApkInstaller.canInstallPackages(ctx)) {
+            ApkInstaller.openUnknownSourcesSettings(ctx);
+            ret.put("started", false);
+            ret.put("needPermission", true);
+            call.resolve(ret);
+            return;
+        }
+        try {
+            long id = ApkInstaller.startDownload(ctx, url);
+            ret.put("started", true);
+            ret.put("needPermission", false);
+            ret.put("downloadId", id);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("启动下载失败: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void openDownloadInBrowser(PluginCall call) {
+        String url = call.getString("url", "https://stone2010.github.io/chat/Chat.apk");
+        ApkInstaller.openInBrowser(getContext(), url);
+        call.resolve();
     }
 
     @PluginMethod
@@ -70,7 +264,6 @@ public class KeepAlivePlugin extends Plugin {
             candidates.add(comp("com.letv.android.letvsafe", "com.letv.android.letvsafe.AutobootManageActivity"));
         }
 
-        // Append generic candidates as extra fallback for cross-ROM installs
         candidates.add(comp("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"));
         candidates.add(comp("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"));
         candidates.add(comp("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"));
@@ -91,7 +284,6 @@ public class KeepAlivePlugin extends Plugin {
             }
         }
 
-        // Fallback: application details page
         try {
             Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
             details.setData(Uri.parse("package:" + pkg));
@@ -187,6 +379,7 @@ public class KeepAlivePlugin extends Plugin {
             Intent serviceIntent = new Intent(ctx, ChatKeepAliveService.class);
             ContextCompat.startForegroundService(ctx, serviceIntent);
             ChatKeepAliveService.isRunning = true;
+            NativeMessageNotifier.triggerPollNow(ctx);
         } catch (Exception e) {
             call.reject("启动后台保活服务失败: " + e.getMessage());
             return;
@@ -210,19 +403,33 @@ public class KeepAlivePlugin extends Plugin {
     @PluginMethod
     public void showMessageNotification(PluginCall call) {
         try {
-            ChatKeepAliveService.createNotificationChannels(getContext());
             String title = call.getString("title", "Chat 新消息");
             String body = call.getString("body", "");
-            NotificationManagerCompat.from(getContext()).notify(
-                (int) (System.currentTimeMillis() % 100000),
-                new NotificationCompat.Builder(getContext(), ChatKeepAliveService.CHANNEL_MESSAGES)
-                    .setSmallIcon(R.drawable.ic_notification)
-                    .setContentTitle(title)
-                    .setContentText(body)
-                    .setAutoCancel(true)
-                    .setPriority(NotificationCompat.PRIORITY_HIGH)
-                    .build()
-            );
+            String conversationId = call.getString("conversationId", "");
+            int unreadCount = call.getInt("unreadCount", 1);
+            int totalUnread = call.getInt("totalUnread", unreadCount);
+            boolean silent = Boolean.TRUE.equals(call.getBoolean("silent", false));
+
+            // 优先用消息真实 created_at 时间戳做前后台去重
+            double createdAtNum = call.getDouble("createdAt", 0d);
+            long msgMs = (long) createdAtNum;
+            String createdIso = call.getString("createdAtIso", "");
+            if (msgMs <= 0 && createdIso != null && !createdIso.isEmpty()) {
+                msgMs = NativeMessageNotifier.parseIsoMs(createdIso);
+            }
+            Context ctx = getContext();
+            if (conversationId != null && !conversationId.isEmpty() && msgMs > 0) {
+                long already = prefs(ctx).getLong("notified_ts_" + conversationId, 0L);
+                if (msgMs <= already) {
+                    call.resolve();
+                    return;
+                }
+            }
+
+            NativeMessageNotifier.postMessageNotification(ctx, conversationId, title, body, unreadCount, totalUnread, silent);
+            if (msgMs > 0) {
+                NativeMessageNotifier.markTimestampNotified(ctx, conversationId, msgMs);
+            }
             call.resolve();
         } catch (Exception e) {
             call.reject(e.getMessage());
@@ -236,6 +443,14 @@ public class KeepAlivePlugin extends Plugin {
 
         NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         boolean notificationsEnabled = nm != null && nm.areNotificationsEnabled();
+        if (notificationsEnabled && nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                android.app.NotificationChannel ch = nm.getNotificationChannel(ChatKeepAliveService.CHANNEL_MESSAGES);
+                if (ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                    notificationsEnabled = false;
+                }
+            } catch (Throwable ignored) {}
+        }
 
         boolean serviceRunning = ChatKeepAliveService.isRunning || isServiceRunningSystem(ctx);
 
@@ -246,17 +461,21 @@ public class KeepAlivePlugin extends Plugin {
             lower.contains("xiaomi") || lower.contains("redmi") || lower.contains("huawei") ||
             lower.contains("honor") || lower.contains("oppo") || lower.contains("oneplus") ||
             lower.contains("realme") || lower.contains("vivo") || lower.contains("iqoo") ||
-            lower.contains("meizu") || lower.contains("samsung");
+            lower.contains("meizu") || lower.contains("samsung") || lower.contains("asus") ||
+            lower.contains("lenovo") || lower.contains("motorola") || lower.contains("moto") ||
+            lower.contains("nubia") || lower.contains("zte");
 
         JSObject obj = new JSObject();
         obj.put("notificationsEnabled", notificationsEnabled);
         obj.put("batteryOptimizationIgnored", ignoringBattery);
         obj.put("serviceRunning", serviceRunning);
-        obj.put("keepAliveEnabled", prefs(ctx).getBoolean(BootReceiver.KEY_ENABLED, false));
+        obj.put("keepAliveEnabled", prefs(ctx).getBoolean(BootReceiver.KEY_ENABLED, true));
         obj.put("manufacturer", manufacturer);
         obj.put("brand", brand);
         obj.put("sdkInt", Build.VERSION.SDK_INT);
         obj.put("autostartSupported", autostartSupported);
+        obj.put("autostartRequired", autostartSupported);
+        obj.put("autostartConfirmed", prefs(ctx).getBoolean("autostart_user_confirmed", false));
         return obj;
     }
 

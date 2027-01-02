@@ -31,7 +31,7 @@ export const OnboardingPage: React.FC<Props> = ({ onFinish }) => {
   const titles = ['保持在线，不漏消息', '开启消息通知', '允许自启动和后台运行', '保持后台连接'];
 
   return (
-    <div className="flex h-full w-full flex-col bg-md-bg pt-safe">
+    <div data-onboarding-page="1" className="flex h-full w-full flex-col bg-md-bg pt-safe">
       <div className="mx-auto w-full max-w-lg shrink-0 px-5 pt-4">
         <div className="flex items-center justify-between pb-3">
           <span className="text-[13px] font-medium text-md-secondary">{step === 0 ? '首次使用设置' : `第 ${step} 步 / ${total - 1} 步`}</span>

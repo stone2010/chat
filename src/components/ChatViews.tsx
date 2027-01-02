@@ -8,7 +8,8 @@ import { GithubCard, GitHubMark } from './GithubCard';
 import { ContactsSyncModal, GithubFriendsModal } from './CommunityModals';
 import { RobotSettingsModal } from './RobotSettingsModal';
 import { Icon, type IconName } from './Icon';
-import { isNativeAndroid } from '../lib/keepAlive';
+import { isNativeAndroid, openMessageChannelSettings } from '../lib/keepAlive';
+import { UPDATE_CHECK_EVENT } from '../lib/update';
 import { useVoiceRecorder } from '../lib/voice';
 import {
   EMOJI_LIST,
@@ -1176,6 +1177,7 @@ interface ProfilePaneProps {
   isDesktop?: boolean;
   embedded?: boolean;
   onOpenDirect?: (peerId: string) => void;
+  appVersion?: string;
 }
 
 export const ProfilePane: React.FC<ProfilePaneProps> = ({
@@ -1193,6 +1195,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
   onToast,
   embedded,
   onOpenDirect,
+  appVersion,
 }) => {
   const [editing, setEditing] = useState(false);
   const [username, setUsername] = useState(profile.username);
@@ -1588,6 +1591,31 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
             <span className="text-[15px] font-medium text-md-on-surface">通知与保活权限引导</span>
             <Icon name="chevron_right" size={20} className="text-md-tertiary" />
           </button>
+          <button
+            onClick={() => window.dispatchEvent(new CustomEvent(UPDATE_CHECK_EVENT, { detail: { manual: true } }))}
+            className="flex w-full items-center justify-between border-t border-md-outline-variant px-5 py-4 text-left transition hover:bg-md-container/60"
+          >
+            <span className="flex items-center gap-2.5 text-[15px] font-medium text-md-on-surface">
+              <Icon name="refresh" size={19} className="text-md-secondary" />
+              检查更新
+            </span>
+            <span className="flex items-center gap-1 text-[13px] text-md-secondary">
+              v{appVersion || ''}
+              <Icon name="chevron_right" size={20} className="text-md-tertiary" />
+            </span>
+          </button>
+          {isNativeAndroid && (
+            <button
+              onClick={() => openMessageChannelSettings().catch(() => undefined)}
+              className="flex w-full items-center justify-between border-t border-md-outline-variant px-5 py-4 text-left transition hover:bg-md-container/60"
+            >
+              <span className="text-left">
+                <span className="block text-[15px] font-medium text-md-on-surface">横幅通知与桌面红点设置</span>
+                <span className="mt-0.5 block text-[12px] text-md-secondary">若锁屏不弹横幅或桌面无红点，点此检查悬浮通知/角标开关</span>
+              </span>
+              <Icon name="chevron_right" size={20} className="ml-2 shrink-0 text-md-tertiary" />
+            </button>
+          )}
         </div>
 
         <div className="px-2 pt-5 pb-2 text-[13px] font-medium text-md-secondary">消息通知与后台保活</div>
@@ -1619,7 +1647,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
               className="flex w-full items-center justify-between px-5 py-4 transition hover:bg-md-container/60"
             >
               <span className="text-[15px] font-medium text-md-on-surface">关于</span>
-              <span className="text-[13px] text-md-secondary">v1.6.0</span>
+              <span className="text-[13px] text-md-secondary">v{appVersion || ''}</span>
             </a>
           </div>
         </details>
