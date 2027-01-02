@@ -54,6 +54,8 @@ interface DesktopWebProps {
   onOpenImage: (url: string, name?: string) => void;
   onDraftChange: (convId: string, text: string) => void;
   onToast: (msg: string) => void;
+  /** 语音通话：拨打私聊好友（硬件网关或网页端接听） */
+  onVoiceCall?: (peerId: string, peerName: string) => void;
 
   // 会话、好友、群聊扩展
   drafts: Record<string, string>;
@@ -130,6 +132,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   onOpenImage,
   onDraftChange,
   onToast,
+  onVoiceCall,
   drafts,
   friendIds,
   pendingFriendCount,
@@ -997,6 +1000,13 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                   <Icon name="code" size={14} />
                   <span className="hidden sm:inline">GitHub 名片</span>
                 </button>
+                {activeConversation.type === 'direct' && activeConversation.peerId && onVoiceCall && (
+                  <button onClick={() => activeConversation.peerId && onVoiceCall(activeConversation.peerId, activeConversation.name)}
+                    title="语音通话" aria-label="语音通话"
+                    className="flex h-8 w-8 items-center justify-center rounded-lg text-[#1e8e3e] transition hover:bg-[#e6f4ea] dark:hover:bg-white/10">
+                    <Icon name="call" size={18} />
+                  </button>
+                )}
                 <button onClick={() => { setSearchOpen((v) => !v); setChatQuery(''); }}
                   title="搜索聊天记录" aria-label="搜索聊天记录"
                   className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${

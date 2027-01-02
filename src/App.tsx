@@ -3,6 +3,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ConversationItem, FriendData, MessageItem, SupabaseConfig, UserProfile } from './lib/types';
 import { formatMessagePreview } from './lib/types';
 import { getStoredConfig, isDemoMode, setDemoMode } from './lib/supabaseClient';
+import { useVoiceCall, type CallEndInfo } from './lib/call';
+import { CallOverlay } from './components/CallOverlay';
 import { DemoBackend, SupabaseBackend, type ChatBackend } from './lib/chatApi';
 import {
   addNotificationTapListener,
@@ -279,6 +281,55 @@ export function App() {
       console.warn('refreshFriends', e);
     }
   }, []);
+
+  // 语音通话：网页端 ↔ 网页端（WebRTC），网页端 ↔ 小智硬件（经 voice-bridge 中转）
+  const handleCallEnd = useCallback(async (info: CallEndInfo) => {
+    const b = backendRef.current;
+    if (!b || b.mode === 'demo') return;
+    if (info.direction !== 'out') return;
+    let text = '';
+    if (info.outcome === 'completed') {
+      const sec = Math.max(1, info.durationSec);
+      const mm = Math.floor(sec / 60);
+      const ss = sec % 60;
+      text = `📞 语音通话 ${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+    } else if (info.outcome === 'declined') {
+      text = '📞 对方已拒绝';
+    } else if (info.outcome === 'busy') {
+      text = '📞 对方正在通话中';
+    } else if (info.outcome === 'missed') {
+      text = '📞 无人接听';
+    } else if (info.outcome === 'failed') {
+      text = '📞 通话连接失败';
+    }
+    if (!text) return;
+    try {
+      const convId = await b.openDirectChat(info.peerId);
+      const msg = await b.sendMessage(convId, text);
+      if (activeConvRef.current === convId) {
+        setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg].sort((a, c) => a.created_at.localeCompare(c.created_at))));
+      }
+      void refreshConversations();
+    } catch (e) {
+      console.warn('call record', e);
+    }
+  }, [refreshConversations]);
+
+  const callMyId = screen === 'main' && backend?.mode === 'supabase' ? backend.getCurrentUserId() || '' : '';
+  const voiceCall = useVoiceCall({
+    enabled: !!callMyId,
+    myId: callMyId,
+    myName: myProfile?.username || '',
+    onEnd: handleCallEnd,
+    onToast: showToast,
+  });
+  const startVoiceCall = useCallback((peerId: string, peerName: string) => {
+    if (backendRef.current?.mode === 'demo') {
+      showToast('演示模式不支持语音通话');
+      return;
+    }
+    void voiceCall.startCall(peerId, peerName);
+  }, [showToast, voiceCall.startCall]);
 
   const loadActiveMessages = useCallback(async (convId: string, mark = true) => {
     const b = backendRef.current;
@@ -1300,6 +1351,7 @@ export function App() {
     onToast: showToast,
     onOpenGroupDetail: () => setGroupDetailOpen(true),
     onOpenUserProfile: openUserProfile,
+    onVoiceCall: startVoiceCall,
   };
 
   const modals = (
@@ -1492,6 +1544,17 @@ export function App() {
     </>
   );
 
+  const callOverlay = (
+    <CallOverlay
+      call={voiceCall.call}
+      myName={myProfile.username}
+      onAccept={() => { void voiceCall.acceptCall(); }}
+      onReject={voiceCall.rejectCall}
+      onHangUp={voiceCall.hangUp}
+      onToggleMute={voiceCall.toggleMute}
+    />
+  );
+
   if (isDesktop) {
     return (
       <>
@@ -1582,6 +1645,7 @@ export function App() {
           {...chatActions}
         />
         {modals}
+        {callOverlay}
         {toast && <Toast msg={toast} />}
       </>
     );
@@ -1671,6 +1735,7 @@ export function App() {
         </div>
       )}
       {modals}
+      {callOverlay}
       {toast && <Toast msg={toast} />}
     </div>
   );

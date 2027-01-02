@@ -521,6 +521,8 @@ export interface SharedChatActionProps {
   onToast: (msg: string) => void;
   onOpenGroupDetail?: () => void;
   onOpenUserProfile?: (user: { id: string; username?: string; avatar_url?: string | null }) => void;
+  /** 语音通话：拨打私聊好友 */
+  onVoiceCall?: (peerId: string, peerName: string) => void;
 }
 
 interface ChatRoomPaneProps extends SharedChatActionProps {
@@ -557,6 +559,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
   onToast,
   onOpenGroupDetail,
   onOpenUserProfile,
+  onVoiceCall,
   hasMoreBefore,
   onLoadOlder,
   scrollTarget,
@@ -778,6 +781,16 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
               )}
             </div>
           </div>
+          {conversation.type === 'direct' && conversation.peerId && onVoiceCall && (
+            <button
+              onClick={() => conversation.peerId && onVoiceCall(conversation.peerId, conversation.name)}
+              title="语音通话"
+              aria-label="语音通话"
+              className="flex h-10 w-10 items-center justify-center rounded-full text-[#1e8e3e] transition hover:bg-md-container"
+            >
+              <Icon name="call" size={22} />
+            </button>
+          )}
           <button
             onClick={() => {
               setSearchOpen((v) => !v);
