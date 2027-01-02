@@ -46,6 +46,12 @@ export interface KeepAlivePluginApi {
   setBadgeCount(options: { count: number }): Promise<void>;
   setActiveConversation(options: { conversationId: string }): Promise<void>;
   sendTestNotification(): Promise<void>;
+  testNotificationOnHomeScreen(): Promise<KeepAliveStatus>;
+  requestOverlayPermission(): Promise<{ granted: boolean; opened: boolean; status: KeepAliveStatus }>;
+  setOverlayPopupEnabled(options: { enabled: boolean }): Promise<KeepAliveStatus>;
+  setMiuiSetupConfirmed(options: { confirmed: boolean }): Promise<KeepAliveStatus>;
+  openGlobalNotificationSettings(): Promise<void>;
+  openMiuiPermissionEditor(): Promise<void>;
   markConversationRead(options: { conversationId: string; remainingUnread: number }): Promise<void>;
   getLaunchConversation(): Promise<{ conversationId: string }>;
   downloadAndInstall(options: { url: string }): Promise<{ started: boolean; needPermission: boolean; downloadId?: number }>;
@@ -145,6 +151,9 @@ export async function setKeepAliveEnabled(enabled: boolean): Promise<KeepAliveSt
 }
 
 export async function ensureNotificationChannels() {
+  // 安卓端渠道统一由原生 ChatKeepAliveService.createNotificationChannels 创建（带完整铃声/震动/角标参数），
+  // 避免 Capacitor JS createChannel 未设 sound 抢先创建同名渠道导致静音。
+  if (isNativeAndroid) return;
   try {
     const channels = await LocalNotifications.listChannels();
     const ids = new Set(channels.channels.map((c) => c.id));
@@ -176,6 +185,14 @@ export async function notifyNewMessage(
   lastNotifyAt = now;
   try {
     if (isNativeAndroid) {
+      // App 在前台且不在看该会话时，额外弹一条应用内顶部横幅，确保即使系统「浮動通知」关闭也一定能看到
+      if (!document.hidden && !extra?.silent && typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('chat:inapp-banner', {
+            detail: { title, body: body.slice(0, 100), conversationId },
+          }),
+        );
+      }
       // 走原生统一通知：新渠道横幅 + 声音震动 + 点击直达会话 + 桌面角标 + 前后台去重
       await KeepAliveNative.showMessageNotification({
         title,
@@ -296,8 +313,43 @@ export function setNativeActiveConversation(conversationId: string): void {
 }
 
 export async function sendNativeTestNotification(): Promise<void> {
-  if (!isNativeAndroid) return notifyNewMessage('测试好友', '这是一条测试消息：横幅、铃声、焦点通知与红点角标已触发！');
+  if (!isNativeAndroid) return notifyNewMessage('测试好友', '这是一条测试消息：横幅、铃声与红点角标已触发！');
+  if (!document.hidden && typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('chat:inapp-banner', {
+        detail: { title: '测试好友', body: '这是新消息弹出测试（顶部横幅样式预览）', conversationId: '' },
+      }),
+    );
+  }
   await KeepAliveNative.sendTestNotification();
+}
+
+export async function testNotificationOnHomeScreen(): Promise<KeepAliveStatus | null> {
+  if (!isNativeAndroid) return null;
+  return KeepAliveNative.testNotificationOnHomeScreen();
+}
+
+export async function requestOverlayPermission() {
+  if (!isNativeAndroid) return null;
+  return KeepAliveNative.requestOverlayPermission();
+}
+
+export async function setOverlayPopupEnabled(enabled: boolean): Promise<KeepAliveStatus | null> {
+  if (!isNativeAndroid) return null;
+  return KeepAliveNative.setOverlayPopupEnabled({ enabled });
+}
+
+export async function setMiuiSetupConfirmed(confirmed: boolean): Promise<KeepAliveStatus | null> {
+  if (!isNativeAndroid) return null;
+  return KeepAliveNative.setMiuiSetupConfirmed({ confirmed });
+}
+
+export async function openGlobalNotificationSettings(): Promise<void> {
+  if (isNativeAndroid) await KeepAliveNative.openGlobalNotificationSettings();
+}
+
+export async function openMiuiPermissionEditor(): Promise<void> {
+  if (isNativeAndroid) await KeepAliveNative.openMiuiPermissionEditor();
 }
 
 export function setNativeBadgeCount(count: number): void {

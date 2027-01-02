@@ -117,16 +117,120 @@ public class KeepAlivePlugin extends Plugin {
     public void sendTestNotification(PluginCall call) {
         Context ctx = getContext();
         ChatKeepAliveService.createNotificationChannels(ctx);
-        NativeMessageNotifier.postMessageNotification(
-            ctx,
-            "test_preview_conv",
-            "测试好友",
-            "这是一条测试消息：横幅、铃声、焦点通知与红点角标已触发！",
-            3,
-            3,
-            false
-        );
+        NativeMessageNotifier.postTestNotification(ctx);
         call.resolve();
+    }
+
+    /** 发一条测试通知后退回手机桌面，4.5 秒后再发一条全新 ID 的通知：让用户亲眼在桌面看到弹窗与红点角标变化。 */
+    @PluginMethod
+    public void testNotificationOnHomeScreen(PluginCall call) {
+        Context ctx = getContext();
+        ChatKeepAliveService.createNotificationChannels(ctx);
+        NativeMessageNotifier.postTestNotification(ctx);
+        try {
+            if (getActivity() != null) {
+                getActivity().moveTaskToBack(true);
+            } else {
+                Intent home = new Intent(Intent.ACTION_MAIN);
+                home.addCategory(Intent.CATEGORY_HOME);
+                home.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(home);
+            }
+        } catch (Throwable ignored) {
+        }
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    NativeMessageNotifier.postTestNotification(getContext().getApplicationContext());
+                } catch (Throwable ignored) {
+                }
+            }
+        }, 4500L);
+        call.resolve(buildStatus());
+    }
+
+    @PluginMethod
+    public void requestOverlayPermission(PluginCall call) {
+        Context ctx = getContext();
+        JSObject ret = new JSObject();
+        boolean grantedBefore = FloatingBannerHelper.canDraw(ctx);
+        if (!grantedBefore) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + ctx.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+            } catch (Throwable t) {
+                try {
+                    Intent fallback = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION);
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(fallback);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        FloatingBannerHelper.setPopupEnabled(ctx, true);
+        ret.put("granted", FloatingBannerHelper.canDraw(ctx));
+        ret.put("opened", !grantedBefore);
+        ret.put("status", buildStatus());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setOverlayPopupEnabled(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
+        FloatingBannerHelper.setPopupEnabled(getContext(), enabled);
+        call.resolve(buildStatus());
+    }
+
+    @PluginMethod
+    public void setMiuiSetupConfirmed(PluginCall call) {
+        boolean confirmed = Boolean.TRUE.equals(call.getBoolean("confirmed", true));
+        prefs(getContext()).edit().putBoolean("miui_notif_setup_confirmed", confirmed).apply();
+        call.resolve(buildStatus());
+    }
+
+    @PluginMethod
+    public void openGlobalNotificationSettings(PluginCall call) {
+        try {
+            Intent intent = new Intent("android.settings.NOTIFICATION_SETTINGS");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            call.resolve();
+        } catch (Exception e) {
+            openNotificationSettings(call);
+        }
+    }
+
+    @PluginMethod
+    public void openMiuiPermissionEditor(PluginCall call) {
+        Context ctx = getContext();
+        String pkg = ctx.getPackageName();
+        List<Intent> candidates = new ArrayList<>();
+        Intent a1 = new Intent("miui.intent.action.APP_PERM_EDITOR");
+        a1.setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity");
+        a1.putExtra("extra_pkgname", pkg);
+        candidates.add(a1);
+
+        Intent a2 = new Intent();
+        a2.setComponent(new ComponentName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity"));
+        a2.putExtra("extra_pkgname", pkg);
+        candidates.add(a2);
+
+        Intent a3 = new Intent("miui.intent.action.APP_PERM_EDITOR");
+        a3.putExtra("extra_pkgname", pkg);
+        candidates.add(a3);
+
+        for (Intent it : candidates) {
+            try {
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(it);
+                call.resolve();
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        openAppDetailsSettings(call);
     }
 
     @PluginMethod
@@ -517,6 +621,9 @@ public class KeepAlivePlugin extends Plugin {
         obj.put("focusProtocol", PlatformUtils.focusProtocolVersion(ctx));
         obj.put("focusSupported", PlatformUtils.isFocusProtocolSupported(ctx));
         obj.put("focusPermitted", PlatformUtils.canShowMiFocus(ctx));
+        obj.put("overlayEnabled", FloatingBannerHelper.canDraw(ctx));
+        obj.put("overlayPopupEnabled", FloatingBannerHelper.isPopupEnabled(ctx));
+        obj.put("miuiSetupConfirmed", prefs(ctx).getBoolean("miui_notif_setup_confirmed", false));
         return obj;
     }
 

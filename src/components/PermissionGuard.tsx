@@ -6,7 +6,9 @@ import {
   openAutoStartSettings,
   openNotificationSettings,
   requestNotificationPermission,
+  requestOverlayPermission,
   setAutostartConfirmed,
+  setMiuiSetupConfirmed,
 } from '../lib/keepAlive';
 import { Icon } from './Icon';
 
@@ -29,6 +31,7 @@ export const PermissionGuard: React.FC = () => {
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
+  const [xiaomiTipDismissed, setXiaomiTipDismissed] = useState(false);
   const awaitingSettingsRef = useRef<'notif' | 'autostart' | null>(null);
   const visibleModalRef = useRef(false);
 
@@ -93,7 +96,74 @@ export const PermissionGuard: React.FC = () => {
     };
   }, [refresh]);
 
-  if (!isNativeAndroid || !status || !visible || isAllGranted(status)) return null;
+  if (!isNativeAndroid || !status) return null;
+
+  // 小米 / 澎湃：通知和自启动都开了，但「浮動通知/图标角标」默认关闭时，每次打开 App 顶部弹出黄色引导卡（可临时关闭）
+  const popupReady = !!status.overlayEnabled && status.overlayPopupEnabled !== false;
+  if (
+    isAllGranted(status) &&
+    status.isXiaomi &&
+    !popupReady &&
+    !status.miuiSetupConfirmed &&
+    !xiaomiTipDismissed &&
+    !isOnboardingVisible()
+  ) {
+    return (
+      <div className="fixed inset-x-3 z-[80] mx-auto max-w-md rounded-3xl border-2 border-[#f59e0b] bg-[#fffbeb] p-4 shadow-2xl" style={{ top: 'calc(env(safe-area-inset-top, 0px) + 10px)' }}>
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Icon name="warning" size={20} />
+            <span className="text-[15px] font-bold text-[#92400e]">小米系统默认关掉了你的消息弹窗和红点</span>
+          </div>
+          <button
+            onClick={() => setXiaomiTipDismissed(true)}
+            aria-label="本次关闭提示"
+            className="px-1 text-[18px] leading-none text-amber-700/60"
+          >
+            ×
+          </button>
+        </div>
+        <p className="mt-2 text-[12.5px] leading-relaxed text-[#78350f]">
+          小米对第三方应用默认关闭「浮動通知」和「应用图标角标」，所以消息只进通知栏、不弹出、桌面没红点。任选一种方式一次解决：
+        </p>
+        <div className="mt-3 space-y-2">
+          <button
+            onClick={async () => {
+              setBusy('overlay');
+              await requestOverlayPermission().catch(() => undefined);
+              setTimeout(() => {
+                refresh({ autoClose: true });
+                setBusy(null);
+              }, 1200);
+            }}
+            className="h-10 w-full rounded-xl bg-[#2E52FF] text-[13.5px] font-semibold text-white active:opacity-90"
+          >
+            方式 A：一键开启顶部悬浮窗弹窗（只需开1个开关）
+          </button>
+          <div className="flex gap-2">
+            <button
+              onClick={() => openNotificationSettings().catch(() => undefined)}
+              className="h-10 flex-1 rounded-xl border border-[#f59e0b] bg-white text-[12.5px] font-semibold text-[#92400e]"
+            >
+              方式 B：去开「浮動通知」+「图标角标」
+            </button>
+            <button
+              onClick={async () => {
+                const s = await setMiuiSetupConfirmed(true);
+                if (s) setStatus(s);
+              }}
+              className="h-10 rounded-xl bg-amber-100 px-3 text-[12px] font-semibold text-[#92400e]"
+            >
+              我已开启
+            </button>
+          </div>
+        </div>
+        {busy === 'overlay' && <div className="mt-2 text-[11.5px] text-amber-800">请在系统页面打开「在其他应用上层显示」后返回…</div>}
+      </div>
+    );
+  }
+
+  if (!visible || isAllGranted(status)) return null;
 
   const notifOk = status.notificationsEnabled;
   const autoOk = isAutostartOk(status);

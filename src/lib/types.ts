@@ -175,6 +175,9 @@ export interface KeepAliveStatus {
   focusProtocol?: number;
   focusSupported?: boolean;
   focusPermitted?: boolean;
+  overlayEnabled?: boolean;
+  overlayPopupEnabled?: boolean;
+  miuiSetupConfirmed?: boolean;
 }
 
 export function formatMessagePreview(m: {

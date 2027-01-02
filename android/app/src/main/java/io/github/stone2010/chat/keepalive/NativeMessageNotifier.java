@@ -456,23 +456,39 @@ public final class NativeMessageNotifier {
         }
     }
 
-    /** 前端主动调用或测试入口。 */
+    /** 前端主动调用或测试入口。不写入 active_notif_convs，避免被后台轮询当作已读会话立刻清除。 */
     public static void postMessageNotification(Context ctx, String conversationId, String title, String body, int unreadInConv, int totalUnread, boolean silent) {
         int contrib = Math.max(1, unreadInConv > 0 ? unreadInConv : 1);
         postNotificationInternal(ctx, new NotifyItem(conversationId, title, body, Math.max(1, unreadInConv), contrib, silent, System.currentTimeMillis()));
-        SharedPreferences sp = prefs(ctx);
-        Set<String> set = new HashSet<>(sp.getStringSet("active_notif_convs", new HashSet<String>()));
-        if (conversationId != null && !conversationId.isEmpty()) {
-            set.add(conversationId);
-            sp.edit().putStringSet("active_notif_convs", set).apply();
-        }
         int badge = totalUnread > 0 ? totalUnread : contrib;
         BadgeHelper.setBadge(ctx, badge);
+    }
+
+    /** 测试通知：每次使用全新通知 ID（小米官方规则：点击图标后角标需新 ID 或新 messageCount 才重新出现），且不被轮询清理。 */
+    public static void postTestNotification(Context ctx) {
+        Context app = ctx.getApplicationContext();
+        SharedPreferences sp = prefs(app);
+        String prevConv = sp.getString("last_test_conv_id", "");
+        if (prevConv != null && !prevConv.isEmpty()) {
+            try {
+                NotificationManager sysNm = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (sysNm != null) sysNm.cancel(notificationIdFor(prevConv));
+            } catch (Throwable ignored) {
+            }
+        }
+        String newConv = "test_preview_" + System.currentTimeMillis();
+        sp.edit().putString("last_test_conv_id", newConv).apply();
+        postNotificationInternal(app, new NotifyItem(newConv, "测试好友", "这是新消息弹出与红点测试：点击卡片可直接进入会话", 3, 3, false, System.currentTimeMillis()));
+        BadgeHelper.setBadge(app, 3);
     }
 
     private static void postNotificationInternal(Context ctx, NotifyItem item) {
         Context app = ctx.getApplicationContext();
         ChatKeepAliveService.createNotificationChannels(app);
+
+        // 悬浮窗兜底弹窗：不受 MIUI「浮動通知」默认关闭影响；即使系统通知被关，悬浮窗仍可见
+        FloatingBannerHelper.onNewMessage(app, item.convId, item.title, item.body, item.silent);
+
         NotificationManagerCompat nm = NotificationManagerCompat.from(app);
         if (!nm.areNotificationsEnabled()) return;
 
@@ -515,7 +531,10 @@ public final class NativeMessageNotifier {
 
         Notification built = builder.build();
         BadgeHelper.applyMessageCount(built, badgeNum);
-        MiuiFocusHelper.apply(app, built, item.title, preview, item.unreadInConv, pi);
+        // 仅在系统确认本应用具备焦点通知权限时才注入 miui.focus.param，避免非白名单设备解析异常影响普通横幅
+        if (PlatformUtils.canShowMiFocus(app)) {
+            MiuiFocusHelper.apply(app, built, item.title, preview, item.unreadInConv, pi);
+        }
 
         try {
             nm.notify(notifId, built);

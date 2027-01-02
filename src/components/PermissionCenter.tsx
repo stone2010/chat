@@ -3,17 +3,22 @@ import type { KeepAliveStatus } from '../lib/types';
 import {
   getKeepAliveStatus,
   isNativeAndroid,
-  notifyNewMessage,
   openAppDetailsSettings,
   openAutoStartSettings,
   openBatteryOptimizationSettings,
-  openNotificationSettings,
+  openGlobalNotificationSettings,
   openMessageChannelSettings,
-  sendNativeTestNotification,
+  openMiuiPermissionEditor,
+  openNotificationSettings,
   requestBatteryOptimizationExemption,
   requestNotificationPermission,
+  requestOverlayPermission,
+  sendNativeTestNotification,
   setAutostartConfirmed,
   setKeepAliveEnabled,
+  setMiuiSetupConfirmed,
+  setOverlayPopupEnabled,
+  testNotificationOnHomeScreen,
 } from '../lib/keepAlive';
 import { Icon } from './Icon';
 
@@ -94,8 +99,141 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
     setTimeout(refresh, 800);
   };
 
+  const popupReady = !!status?.overlayEnabled && status?.overlayPopupEnabled !== false;
+  const xiaomiBannerOk = popupReady || !!status?.miuiSetupConfirmed;
+
   return (
     <div>
+      {has('notification') && status?.isXiaomi && (
+        <div className="mb-4 overflow-hidden rounded-3xl border-2 border-[#f59e0b] bg-[#fffbeb] shadow-sm">
+          <div className="bg-[#f59e0b] px-4 py-3 text-white">
+            <div className="text-[16px] font-bold">小米 / 澎湃 弹出与桌面红点专修</div>
+            <div className="mt-0.5 text-[12px] leading-snug text-amber-50">
+              系统默认关闭第三方应用的「浮動通知」和「应用图标角标」，且不能用代码强开。按下面两步开一次即可永久生效。
+            </div>
+          </div>
+          <div className="space-y-4 px-4 py-4">
+            {/* 方式一：悬浮窗兜底 */}
+            <div className="rounded-2xl border border-amber-200 bg-white p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[14px] font-bold text-slate-900">① 顶部悬浮窗弹窗（最省事，推荐）</span>
+                {popupReady && (
+                  <span className="rounded-full bg-green-600 px-2 py-0.5 text-[11px] font-semibold text-white">已生效</span>
+                )}
+              </div>
+              <p className="mt-1.5 text-[12.5px] leading-relaxed text-slate-600">
+                {popupReady
+                  ? '已在屏幕顶层开启消息卡片弹窗：即使不开系统浮動通知，后台来消息也会直接从屏幕顶部弹出。'
+                  : '小米不让普通应用默认弹系统横幅。开启这个只需在系统弹窗里打开 1 个开关，后台来消息就能直接在你屏幕上弹出卡片。'}
+              </p>
+              {!popupReady ? (
+                <button
+                  onClick={async () => {
+                    setBusy('overlay');
+                    try {
+                      const r = await requestOverlayPermission();
+                      if (r) {
+                        setStatus(r.status);
+                        onStatusChange?.(r.status);
+                      }
+                      showTip('请在打开的页面里把「允许显示在其他应用上层」开关打开，然后返回本应用');
+                    } catch {
+                      showTip('无法打开悬浮窗设置页，请前往应用详情 → 权限 → 悬浮窗开启');
+                    }
+                    setTimeout(refresh, 1500);
+                    setBusy(null);
+                  }}
+                  className="mt-3 h-11 w-full rounded-xl bg-[#2E52FF] text-[14px] font-semibold text-white active:opacity-90"
+                >
+                  {busy === 'overlay' ? '正在打开…' : '一键开启悬浮窗弹窗（1 个开关搞定）'}
+                </button>
+              ) : (
+                <div className="mt-3 flex items-center justify-between rounded-xl bg-slate-50 px-3 py-2">
+                  <span className="text-[12.5px] font-medium text-slate-700">启用顶部悬浮卡片弹窗</span>
+                  <ToggleSwitch
+                    checked={status?.overlayPopupEnabled !== false}
+                    onChange={async (v) => {
+                      const s = await setOverlayPopupEnabled(v);
+                      if (s) setStatus(s);
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* 方式二：系统原生浮動通知 + 应用图标角标 */}
+            <div className="rounded-2xl border border-amber-200 bg-white p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[14px] font-bold text-slate-900">② 系统浮動通知 + 应用图标角标（红点必开）</span>
+                {status?.miuiSetupConfirmed && (
+                  <span className="rounded-full bg-green-600 px-2 py-0.5 text-[11px] font-semibold text-white">已确认</span>
+                )}
+              </div>
+              <ol className="mt-2 list-decimal space-y-1.5 pl-4 text-[12.5px] leading-relaxed text-slate-700">
+                <li>
+                  点下方「去系统通知页」进入 Chat 通知设置（<b>注意是应用通知页，不是单个渠道页</b>）
+                </li>
+                <li>
+                  打开 <b className="text-[#b45309]">「浮動通知」</b>（部分版本叫「悬浮通知」）→ 负责屏幕顶部弹出横幅
+                </li>
+                <li>
+                  打开 <b className="text-[#b45309]">「应用图标角标」</b>（或「显示桌面图标角标」）→ 负责桌面红点
+                </li>
+                <li>
+                  点进 <b className="text-[#b45309]">「已分组通知规则」</b>，把「推荐」改成 <b className="text-[#b91c1c]">「重要」</b>（否则 MIUI 会把消息塞进「不重要通知」，不响铃、不弹出、不出红点！）
+                </li>
+              </ol>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  onClick={() => openNotificationSettings().catch(() => undefined)}
+                  className="h-10 flex-1 rounded-xl bg-[#2E52FF] px-3 text-[13px] font-semibold text-white active:opacity-90"
+                >
+                  去系统通知页开启这3项
+                </button>
+                <button
+                  onClick={async () => {
+                    const s = await setMiuiSetupConfirmed(true);
+                    if (s) setStatus(s);
+                    showTip('已记录确认。可点击下方「回桌面实测」验证弹窗与红点');
+                  }}
+                  className="h-10 rounded-xl border border-[#2E52FF] bg-white px-3 text-[13px] font-semibold text-[#2E52FF]"
+                >
+                  我已开启这3项
+                </button>
+              </div>
+              <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1.5 text-[12px] font-medium text-md-primary">
+                <button className="underline underline-offset-2" onClick={() => openGlobalNotificationSettings().catch(() => undefined)}>
+                  全局桌面图标角标总开关 →
+                </button>
+                <button className="underline underline-offset-2" onClick={() => openMiuiPermissionEditor().catch(() => undefined)}>
+                  后台弹出界面/悬浮窗权限页 →
+                </button>
+              </div>
+            </div>
+
+            {/* 桌面实测 */}
+            <button
+              onClick={async () => {
+                setBusy('hometest');
+                try {
+                  await testNotificationOnHomeScreen();
+                  showTip('已退回桌面！请盯着 Chat 图标：现在和第 4 秒会各弹一条消息并点亮角标');
+                } catch {
+                  showTip('实测发送失败，请检查通知权限');
+                }
+                setBusy(null);
+              }}
+              className="h-11 w-full rounded-xl bg-[#16a34a] text-[14px] font-semibold text-white active:bg-green-700"
+            >
+              {busy === 'hometest' ? '正在退回桌面…' : '实测：退回桌面连发 2 条，亲眼看弹出和红点'}
+            </button>
+
+            <p className="text-[11.5px] leading-relaxed text-slate-500">
+              关于「焦点通知 / 超级岛」：小米官方仅向通过企业认证、上架小米应用商店并完成签名白名单审核的应用（且走 MiPush 通道）开放，个人侧载安装包系统直接返回无权限，无法强制显示。上方「悬浮窗卡片 + 铃声震动 + 桌面角标」可完整替代其提醒效果。
+            </p>
+          </div>
+        </div>
+      )}
       <div
         className={
           bare
@@ -110,14 +248,18 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
               desc={
                 !status?.notificationsEnabled
                   ? '通知权限未开启，收不到任何系统提醒'
-                  : status?.bannerEnabled === false
-                    ? '通知已开启，但「悬浮/横幅提醒」未开启（不会有横幅弹出）'
-                    : status?.focusSupported
-                      ? '横幅提醒已开启，已适配澎湃焦点通知/超级岛参数'
+                  : status?.isXiaomi
+                    ? popupReady
+                      ? '顶部悬浮窗弹窗已生效（不受系统浮動通知开关影响）'
+                      : status?.miuiSetupConfirmed
+                        ? '已确认开启系统浮動通知与图标角标'
+                        : '系统通知已开，但小米「浮動通知」/「图标角标」需按上方专修卡单独开启'
+                    : status?.bannerEnabled === false
+                      ? '通知已开启，但「悬浮/横幅提醒」未开启（不会有横幅弹出）'
                       : '通知与横幅提醒均已开启'
               }
               right={
-                status?.notificationsEnabled && status?.bannerEnabled !== false ? (
+                status?.notificationsEnabled && (status?.isXiaomi ? xiaomiBannerOk : status?.bannerEnabled !== false) ? (
                   <div className="flex items-center gap-2">
                     <span className="flex items-center gap-1 text-[13px] font-medium text-md-primary">
                       <Icon name="check_circle" size={17} filled />
@@ -169,7 +311,15 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
                         ? '鸿蒙 4 默认关闭「横幅通知」且不能由应用代码强开，请在页面里开启「横幅通知」与「锁屏通知」'
                         : '打开消息渠道的悬浮横幅、声音与震动开关'
                   }
-                  right={<ActionButton label="去开启横幅" outlined onClick={() => openMessageChannelSettings().catch(() => undefined)} />}
+                  right={
+                    <ActionButton
+                      label={status?.isXiaomi ? '去开浮動通知' : '去开启横幅'}
+                      outlined
+                      onClick={() =>
+                        (status?.isXiaomi ? openNotificationSettings() : openMessageChannelSettings()).catch(() => undefined)
+                      }
+                    />
+                  }
                 />
                 <Row
                   title="桌面图标红点/角标"
