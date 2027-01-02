@@ -43,12 +43,12 @@ VAD_TH = 0.0012        # 本地 VAD 人声能量阈值（原始信号，高于 1
 TOOLS = [
     {
         'name': 'chat_send_message',
-        'description': '发送一条短消息到聊天会话。当用户说"发消息""告诉某人""帮我发""转告"时调用。text 不超过 200 字。',
+        'description': '发送一条短消息给同学/好友。当用户说"给同学发消息""告诉某人""帮我发""转告"时调用。不填 conversation 就默认发给同学的私聊；text 不超过 200 字。',
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'text': {'type': 'string', 'description': '要发送的消息内容'},
-                'conversation': {'type': 'string', 'description': '会话名，默认公共大厅'}
+                'conversation': {'type': 'string', 'description': '目标会话名或会话 ID；不填或填「同学/朋友/私聊」默认发给同学私聊，填「公共大厅」发到群聊'}
             },
             'required': ['text']
         }
@@ -75,7 +75,9 @@ TOOLS = [
 DEFAULT_PERSONA = {
     'nick': '赛博太白',
     'prompt': '你是赛博太白，一个活泼贴心的桌面机器人 AI 助手。说话简洁自然、带点俏皮，'
-              '回答尽量短，适合语音播报；可以帮用户聊天、查询未读消息、发消息给好友。',
+              '回答尽量短，适合语音播报；用户没有手机，主要靠你帮他把话发给同学。'
+              '当用户说「给同学/朋友发消息」「告诉他…」「转告…」时，直接调用 chat_send_message 工具，'
+              '不要填 conversation（默认就是同学私聊），把要说的话完整放进 text，发送后简短确认即可。',
     'voice': 'zh-CN-XiaoxiaoNeural',
 }
 PERSONA_PRESETS = {
@@ -215,6 +217,39 @@ def bridge_call(device_token, action, args=None):
     }, method='POST')
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read().decode())
+
+
+GENERIC_CONV_WORDS = ('同学', '朋友', '好友', '对方', '他', '她', '私聊', '默认', '那个人')
+GROUP_CONV_WORDS = ('群', '大厅', '公共')
+
+
+def resolve_conv(tok, hint=''):
+    """把口述的会话名/ID 解析成精确的会话 ID。
+    泛称（空 / 同学 / 朋友 / 私聊 / 发消息）默认指向唯一的 direct 私聊会话（同学），
+    解决 direct 会话 name 为 NULL、按「私聊」名称匹配不到的问题。
+    返回 (conv_id, display_name)。"""
+    try:
+        r = bridge_call(tok, 'conversations')
+        convs = r.get('conversations', []) if r.get('ok') else []
+    except Exception:
+        convs = []
+    h = (hint or '').strip()
+    direct = [c for c in convs if c.get('type') == 'direct']
+    generic = (not h) or (any(w in h for w in GENERIC_CONV_WORDS)
+                          and not any(w in h for w in GROUP_CONV_WORDS))
+    if generic:
+        if direct:
+            c = direct[0]
+            return c['id'], (c.get('name') or '同学')
+        return '10000000-0000-0000-0000-000000000001', '公共大厅'
+    for c in convs:  # 精确 ID
+        if c['id'] == h:
+            return c['id'], (c.get('name') or '会话')
+    for c in convs:  # 名称包含
+        nm = c.get('name') or ''
+        if h.lower() in nm.lower() or (nm and nm.lower() in h.lower()):
+            return c['id'], nm
+    return h, h
 
 
 def list_input_devices():
@@ -516,14 +551,15 @@ class VirtualDevice:
         try:
             if name == 'chat_send_message':
                 text = str(arguments.get('text', '')).strip()
-                conv = arguments.get('conversation') or '公共大厅'
+                conv_id, conv_name = resolve_conv(tok, arguments.get('conversation') or '')
                 if not text:
                     return '消息内容为空'
-                r = bridge_call(tok, 'send', {'conversation': conv, 'text': text})
+                r = bridge_call(tok, 'send', {'conversation': conv_id, 'text': text})
                 if r.get('ok'):
+                    label = r.get('conversation', conv_name)
                     self.hub.push('chat', who='我(语音)', text=r.get('text', text))
-                    self.hub.push('status', text='已发消息：' + r.get('text', text))
-                    return '已发送到「%s」：%s' % (r.get('conversation', conv), r.get('text', text))
+                    self.hub.push('status', text='已发消息给「%s」：%s' % (label, r.get('text', text)))
+                    return '已发消息给「%s」：%s' % (label, r.get('text', text))
                 return '发送失败：' + str(r.get('error'))
             elif name == 'chat_get_unread':
                 r = bridge_call(tok, 'status')
@@ -531,12 +567,12 @@ class VirtualDevice:
                 self.hub.push('status', text='未读消息：%d 条' % n)
                 return '当前有 %d 条未读消息' % n
             elif name == 'chat_latest_messages':
-                conv = arguments.get('conversation') or '公共大厅'
+                conv_id, conv_name = resolve_conv(tok, arguments.get('conversation') or '')
                 lim = min(8, max(1, int(arguments.get('limit', 5))))
-                r = bridge_call(tok, 'messages', {'conversation': conv, 'limit': lim})
+                r = bridge_call(tok, 'messages', {'conversation': conv_id, 'limit': lim})
                 msgs = r.get('messages', []) if r.get('ok') else []
                 if not msgs:
-                    return '「%s」里暂时没有消息' % conv
+                    return '「%s」里暂时没有消息' % conv_name
                 return '；'.join('%s说：%s' % (m.get('from', '对方'), m.get('text', '')) for m in msgs)
             return '未知工具：' + name
         except Exception as e:
@@ -1106,8 +1142,8 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <div class="app">
  <div class="top"><div class="brand"><span class="dot"></span><span id="brandNick">赛博太白</span> <small>虚拟小智设备 · 官方 xiaozhi.me 云 · 零本地识别模型</small></div>
   <div class="top-right">
-   <span class="pill" id="bridgePill" title="Chat 发消息桥接状态">💬 发消息：检测中</span>
-   <button class="persona-btn" id="bridgeBtn">💬 给朋友发消息</button>
+   <span class="pill" id="bridgePill" title="给同学发消息桥接状态">💬 发消息：检测中</span>
+   <button class="persona-btn" id="bridgeBtn">💬 给同学发消息</button>
    <button class="persona-btn" id="apiBtn">⌘ API 路由</button>
    <button class="persona-btn" id="personaBtn">⚙ 人物设定</button>
    <button class="callbtn" id="callBtn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg><span id="callBtnText">通话模式</span></button>
@@ -1208,20 +1244,20 @@ HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
  </div>
  <div class="overlay" id="bridgeOverlay">
   <div class="panel">
-   <h3>💬 给朋友发消息（Chat 消息桥接）</h3>
-   <div class="sub">把这台设备绑定到你的 Chat 账号，即可<b>直接给会话里的朋友发消息</b>（无需麦克风，稳定可靠）；或对着设备说「给朋友发条消息说…」，由官方云调用发消息工具完成。凭据与 xiaozhi.me 配对互相独立，换设备不会丢失。</div>
+   <h3>💬 给同学发消息</h3>
+   <div class="sub">绑定你的 Chat 账号后，<b>打字直接发给同学（无需麦克风，最稳）</b>，或对着小智设备说「给同学发条消息说…」，由官方云调用发消息工具送达同学手机。默认目标就是同学的私聊会话。</div>
    <label>Chat 设备凭据（device_token）</label>
    <div style="display:flex;gap:6px"><input id="bTok" type="password" placeholder="从 Chat 网页版 / App → 账号与设置 → 桌面机器人接入 → 生成新设备凭据"><button class="pbtn ghost" id="bSave" style="white-space:nowrap">保存并检测</button></div>
    <div class="pnote" id="bStatus" style="margin-top:8px">检测中…</div>
-   <label>选择会话</label>
+   <label>发给谁</label>
    <select id="bConv"></select>
    <label>消息内容（≤200 字）</label>
    <textarea id="bText" maxlength="200" placeholder="例如：我到家啦，晚点聊～"></textarea>
    <div class="pbtns">
-    <button class="pbtn primary" id="bSend">立即发送</button>
+    <button class="pbtn primary" id="bSend">发给同学</button>
     <button class="pbtn ghost" id="bClose">关闭</button>
    </div>
-   <div class="pnote">提示：会话列表来自你账号下已加入的会话（含「私聊」「公共大厅」等）。也可以直接对着设备/通话说「帮我给朋友发消息说 XXX」，同样通过这条桥接发送。</div>
+   <div class="pnote">提示：默认选中「同学（私聊）」，消息直接进你和同学的聊天，同学手机上的 Chat 会立刻收到。也可对设备/通话说「给同学发消息说 XXX」，走同一条桥接。</div>
   </div>
  </div>
 </div>
@@ -1413,11 +1449,18 @@ function renderBridge(){
  else{pill.textContent='💬 发消息：未配置';pill.className='pill'}
  const sel=$('bConv'),prev=sel.value;sel.innerHTML='';
  const list=bridge.conversations||[];
- if(!list.length){const o=document.createElement('option');o.value='';o.textContent='公共大厅';sel.appendChild(o)}
- for(const c of list){const o=document.createElement('option');o.value=c.id||c.name;o.textContent=(c.name||'会话')+' ['+(c.type||'')+']'+(c.preview?' · '+c.preview.slice(0,18):'');sel.appendChild(o)}
+ // 同学私聊（direct）排最前并设为默认目标
+ const sorted=list.slice().sort((a,b)=>(a.type==='direct'?-1:0)-(b.type==='direct'?-1:0));
+ if(!sorted.length){const o=document.createElement('option');o.value='';o.textContent='同学私聊';sel.appendChild(o)}
+ for(const c of sorted){
+   const o=document.createElement('option');o.value=c.id||c.name;
+   const label=c.type==='direct'?'同学（私聊）':(c.name||'会话');
+   o.textContent=label+(c.preview?' · '+c.preview.slice(0,18):'');sel.appendChild(o)
+ }
  if(prev&&[...sel.options].some(o=>o.value===prev))sel.value=prev;
+ else if(sorted.length)sel.value=sorted[0].id||sorted[0].name;
  $('bStatus').innerHTML=bridge.ok
-  ? '✓ 已连接 Chat 账号 <b>'+escapeHtml(bridge.label||'')+'</b> · 未读 '+(bridge.unread||0)+' 条 · 可直接给下列会话发消息，也可对设备说「给朋友发消息说…」'
+  ? '✓ 已连接 Chat 账号 <b>'+escapeHtml(bridge.label||'')+'</b> · 未读 '+(bridge.unread||0)+' 条 · 默认发给<b>同学（私聊）</b>，也可对设备说「给同学发消息说…」'
   : '✗ '+(bridge.error||'未配置 Chat 设备凭据')+'。请在 Chat 网页版 / App → 账号与设置 → 桌面机器人接入 → 生成新设备凭据，粘贴到上方。';
 }
 function escapeHtml(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
@@ -1837,11 +1880,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': '消息内容为空'})
                 return
             try:
-                r = bridge_call(tok, 'send', {'conversation': conv, 'text': text})
+                conv_id, conv_name = resolve_conv(tok, conv)
+                r = bridge_call(tok, 'send', {'conversation': conv_id, 'text': text})
                 if r.get('ok'):
+                    label = r.get('conversation', conv_name)
                     hub.push('chat', who='我(发消息)', text=r.get('text', text))
-                    hub.push('status', text='已发消息到「%s」：%s' % (r.get('conversation', conv or '默认'), r.get('text', text)))
-                self._json(r)
+                    hub.push('status', text='已发消息给「%s」：%s' % (label, r.get('text', text)))
+                    self._json({'ok': True, 'conversation': label, 'conversation_id': conv_id,
+                                'text': r.get('text', text)})
+                else:
+                    self._json(r)
             except Exception as e:
                 self._json({'ok': False, 'error': str(e)[:120]})
         elif p == '/persona/apply':
