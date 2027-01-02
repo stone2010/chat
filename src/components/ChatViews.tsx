@@ -575,6 +575,7 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [newMsgHint, setNewMsgHint] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  const [plusOpen, setPlusOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [replyTarget, setReplyTarget] = useState<MessageItem | null>(null);
@@ -659,12 +660,39 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
 
   useEffect(() => {
     setEmojiOpen(false);
+    setPlusOpen(false);
     setSearchOpen(false);
     setSearchQuery('');
     setReplyTarget(null);
     setAnnouncementDismissed(false);
     if (inputRef.current) inputRef.current.style.height = 'auto';
   }, [conversation?.id]);
+
+  // 草稿恢复/清空时自适应输入框高度（避免发送后或切会话后高度卡住）
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const next = Math.min(el.scrollHeight, 120);
+    el.style.height = `${Math.max(next, 40)}px`;
+    el.style.overflowY = el.scrollHeight > 120 ? 'auto' : 'hidden';
+  }, [draft, conversation?.id]);
+
+  // 软键盘弹出/收起（Android adjustResize + visualViewport）时，自动把最新消息滚到输入栏上方可见区域
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const onResize = () => {
+      if (nearBottomRef.current || document.activeElement === inputRef.current) {
+        window.requestAnimationFrame(() => {
+          const el = scrollRef.current;
+          if (el) el.scrollTop = el.scrollHeight;
+        });
+      }
+    };
+    vv.addEventListener('resize', onResize);
+    return () => vv.removeEventListener('resize', onResize);
+  }, []);
 
   useEffect(() => () => window.clearTimeout(pressTimerRef.current), []);
 
@@ -990,7 +1018,10 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
       )}
       </div>
 
-      <div className="relative shrink-0 bg-md-surface px-3 pt-1 pb-3 sm:px-6 sm:pb-4 pb-safe">
+      <div
+        className="relative shrink-0 border-t border-md-outline-variant/60 bg-md-surface px-2.5 pt-2 sm:px-6"
+        style={{ paddingBottom: 'calc(10px + env(safe-area-inset-bottom, 0px))' }}
+      >
         <div className="mx-auto max-w-[840px]">
           {replyTarget && (
             <div className="mb-2 flex items-center gap-2 rounded-2xl bg-md-container px-3.5 py-2 text-[12px] text-md-secondary">
@@ -1023,79 +1054,161 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
           <input ref={fileInputRef} type="file" className="hidden" onChange={(e) => handleFilePicked(e, 'file')} />
 
           {emojiOpen && (
-            <>
-              <div className="fixed inset-0 z-20" onClick={() => setEmojiOpen(false)} />
-              <div className="animate-fadeIn absolute bottom-16 left-0 z-30 grid max-h-[240px] w-[318px] grid-cols-8 gap-0.5 overflow-y-auto rounded-3xl border border-md-outline-variant bg-md-card p-3 shadow-xl">
-                {EMOJI_LIST.map((em) => (
-                  <button
-                    key={em}
-                    onClick={() => {
-                      setDraftMap((m) => ({ ...m, [draftKey]: draft + em }));
-                      onDraftChange(conversation.id, draft + em);
-                      inputRef.current?.focus();
-                    }}
-                    className="flex h-8 w-8 items-center justify-center rounded-full text-[19px] transition hover:bg-md-container"
-                  >
-                    {em}
-                  </button>
-                ))}
-              </div>
-            </>
+            <div className="mb-2 grid max-h-[208px] grid-cols-8 gap-1 overflow-y-auto rounded-2xl border border-md-outline-variant bg-md-container p-2.5 sm:grid-cols-10">
+              {EMOJI_LIST.map((em) => (
+                <button
+                  key={em}
+                  type="button"
+                  onClick={() => {
+                    const next = draft + em;
+                    setDraftMap((m) => ({ ...m, [draftKey]: next }));
+                    onDraftChange(conversation.id, next);
+                    inputRef.current?.focus();
+                  }}
+                  className="flex h-9 w-full items-center justify-center rounded-full text-[21px] transition hover:bg-md-container-high"
+                >
+                  {em}
+                </button>
+              ))}
+            </div>
           )}
-          <div className="flex items-end gap-0.5 rounded-[28px] border border-md-outline-variant bg-md-container px-2.5 py-2 transition-all focus-within:bg-md-surface focus-within:ring-2 focus-within:ring-md-primary/30">
+
+          {plusOpen && !isDesktop && (
+            <div className="mb-2 grid grid-cols-3 gap-3 rounded-2xl border border-md-outline-variant bg-md-container px-4 py-3.5">
+              <button
+                type="button"
+                disabled={!onSendFile || uploading}
+                onClick={() => {
+                  setPlusOpen(false);
+                  imageInputRef.current?.click();
+                }}
+                className="flex flex-col items-center gap-1.5 rounded-2xl py-1 text-md-on-surface transition active:scale-95 disabled:opacity-40"
+              >
+                <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-md-surface text-md-primary shadow-sm">
+                  <Icon name="image" size={24} />
+                </span>
+                <span className="text-[12px] text-md-secondary">相册图片</span>
+              </button>
+              <button
+                type="button"
+                disabled={!onSendFile || uploading}
+                onClick={() => {
+                  setPlusOpen(false);
+                  fileInputRef.current?.click();
+                }}
+                className="flex flex-col items-center gap-1.5 rounded-2xl py-1 text-md-on-surface transition active:scale-95 disabled:opacity-40"
+              >
+                <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-md-surface text-md-primary shadow-sm">
+                  <Icon name="attach_file" size={24} />
+                </span>
+                <span className="text-[12px] text-md-secondary">发送文件</span>
+              </button>
+              <button
+                type="button"
+                disabled={!onSendFile || uploading || recorder.busy}
+                onClick={() => {
+                  setPlusOpen(false);
+                  if (recorder.recording) recorder.stop();
+                  else recorder.start();
+                }}
+                className="flex flex-col items-center gap-1.5 rounded-2xl py-1 text-md-on-surface transition active:scale-95 disabled:opacity-40"
+              >
+                <span className={`flex h-12 w-12 items-center justify-center rounded-2xl bg-md-surface shadow-sm ${recorder.recording ? 'text-rose-500' : 'text-md-primary'}`}>
+                  <Icon name={recorder.recording ? 'stop_circle' : 'mic'} size={24} />
+                </span>
+                <span className="text-[12px] text-md-secondary">{recorder.recording ? '结束录音' : '语音消息'}</span>
+              </button>
+            </div>
+          )}
+
+          <div className="flex items-end gap-1 rounded-[26px] border border-md-outline-variant bg-md-container px-2 py-1.5 transition-all focus-within:border-md-primary/50 focus-within:bg-md-surface focus-within:ring-2 focus-within:ring-md-primary/20">
             <button
               type="button"
-              onClick={() => setEmojiOpen((v) => !v)}
+              onClick={() => {
+                setPlusOpen(false);
+                setEmojiOpen((v) => !v);
+              }}
               title="表情"
               aria-label="表情"
-              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition ${
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition ${
                 emojiOpen ? 'bg-md-sel text-md-on-sel' : 'text-md-secondary hover:bg-md-container-high'
               }`}
             >
               <Icon name="mood" size={22} />
             </button>
-            <button
-              type="button"
-              onClick={() => imageInputRef.current?.click()}
-              disabled={!onSendFile || uploading}
-              title="发送图片"
-              aria-label="发送图片"
-              className="flex h-10 w-9 shrink-0 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container-high disabled:opacity-40"
-            >
-              <Icon name="image" size={21} />
-            </button>
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={!onSendFile || uploading}
-              title="发送文件"
-              aria-label="发送文件"
-              className="flex h-10 w-9 shrink-0 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container-high disabled:opacity-40"
-            >
-              <Icon name="attach_file" size={21} />
-            </button>
-            <button
-              type="button"
-              onClick={() => (recorder.recording ? recorder.stop() : recorder.start())}
-              disabled={!onSendFile || uploading || recorder.busy}
-              title={recorder.recording ? '停止并发送语音' : '发送语音消息'}
-              aria-label={recorder.recording ? '停止录音并发送' : '发送语音'}
-              data-testid="mobile-voice-btn"
-              className={`flex h-10 w-9 shrink-0 items-center justify-center rounded-full transition disabled:opacity-40 ${
-                recorder.recording ? 'bg-rose-500 text-white' : 'text-md-secondary hover:bg-md-container-high'
-              }`}
-            >
-              <Icon name={recorder.recording ? 'stop_circle' : 'mic'} size={21} />
-            </button>
+
+            {!isDesktop && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEmojiOpen(false);
+                  setPlusOpen((v) => !v);
+                  inputRef.current?.blur();
+                }}
+                title="更多功能（图片、文件、语音）"
+                aria-label="更多功能"
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition ${
+                  plusOpen ? 'bg-md-sel text-md-on-sel' : 'text-md-secondary hover:bg-md-container-high'
+                }`}
+              >
+                <Icon name={plusOpen ? 'close' : 'add'} size={23} />
+              </button>
+            )}
+
+            {isDesktop && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => imageInputRef.current?.click()}
+                  disabled={!onSendFile || uploading}
+                  title="发送图片"
+                  aria-label="发送图片"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container-high disabled:opacity-40"
+                >
+                  <Icon name="image" size={21} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={!onSendFile || uploading}
+                  title="发送文件"
+                  aria-label="发送文件"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container-high disabled:opacity-40"
+                >
+                  <Icon name="attach_file" size={21} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => (recorder.recording ? recorder.stop() : recorder.start())}
+                  disabled={!onSendFile || uploading || recorder.busy}
+                  title={recorder.recording ? '停止并发送语音' : '发送语音消息'}
+                  aria-label="发送语音消息"
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition disabled:opacity-40 ${
+                    recorder.recording ? 'bg-rose-500 text-white' : 'text-md-secondary hover:bg-md-container-high'
+                  }`}
+                >
+                  <Icon name={recorder.recording ? 'stop_circle' : 'mic'} size={21} />
+                </button>
+              </>
+            )}
+
             <textarea
               ref={inputRef}
               rows={1}
               value={draft}
               onChange={(e) => {
-                setDraftMap((m) => ({ ...m, [draftKey]: e.target.value }));
-                onDraftChange(conversation.id, e.target.value);
-                e.target.style.height = 'auto';
-                e.target.style.height = `${Math.min(e.target.scrollHeight, 132)}px`;
+                const val = e.target.value;
+                setDraftMap((m) => ({ ...m, [draftKey]: val }));
+                onDraftChange(conversation.id, val);
+              }}
+              onFocus={() => {
+                setPlusOpen(false);
+                if (nearBottomRef.current && scrollRef.current) {
+                  window.setTimeout(() => {
+                    const el = scrollRef.current;
+                    if (el) el.scrollTop = el.scrollHeight;
+                  }, 250);
+                }
               }}
               onPaste={(e) => {
                 const items = e.clipboardData?.items || [];
@@ -1115,29 +1228,62 @@ export const ChatRoomPane: React.FC<ChatRoomPaneProps> = ({
                 }
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                const nativeKey = e.nativeEvent as KeyboardEvent;
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && nativeKey.keyCode !== 229) {
                   e.preventDefault();
                   doSend();
                 }
               }}
               enterKeyHint="send"
               placeholder="发消息…"
-              className="max-h-[132px] min-h-[40px] flex-1 resize-none bg-transparent px-2 py-2 text-[15px] leading-6 text-md-on-surface placeholder:text-md-tertiary"
+              className="max-h-[120px] min-h-[36px] min-w-0 flex-1 resize-none self-center bg-transparent px-2 py-[6px] text-[16px] leading-[24px] text-md-on-surface placeholder:text-md-tertiary"
             />
-            <button
-              type="button"
-              onClick={doSend}
-              disabled={!draft.trim()}
-              aria-label="发送"
-              title="发送"
-              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition ${
-                draft.trim()
-                  ? 'bg-md-primary-bg text-md-on-primary hover:opacity-90'
-                  : 'cursor-default bg-md-container-high text-md-tertiary'
-              }`}
-            >
-              <Icon name="send" filled={!!draft.trim()} size={20} />
-            </button>
+
+            {recorder.recording ? (
+              <button
+                type="button"
+                onClick={() => recorder.stop()}
+                aria-label="停止并发送语音"
+                title="停止并发送语音"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-500 text-white transition hover:opacity-90"
+              >
+                <Icon name="stop_circle" size={20} />
+              </button>
+            ) : draft.trim() ? (
+              <button
+                type="button"
+                onClick={doSend}
+                disabled={sending}
+                aria-label="发送"
+                title="发送"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-md-primary-bg text-md-on-primary transition hover:opacity-90 disabled:opacity-60"
+              >
+                <Icon name="send" filled size={19} />
+              </button>
+            ) : !isDesktop ? (
+              <button
+                type="button"
+                onClick={() => (recorder.busy ? undefined : recorder.start())}
+                disabled={!onSendFile || uploading || recorder.busy}
+                aria-label="发送语音消息"
+                title="发送语音消息"
+                data-testid="mobile-voice-btn"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-md-secondary transition hover:bg-md-container-high disabled:opacity-40"
+              >
+                <Icon name="mic" size={22} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={doSend}
+                disabled
+                aria-label="发送"
+                title="发送"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-md-container-high text-md-tertiary"
+              >
+                <Icon name="send" size={19} />
+              </button>
+            )}
           </div>
           {isDesktop && <div className="mt-2 text-center text-[11px] text-md-tertiary">Enter 发送 · Shift + Enter 换行</div>}
         </div>

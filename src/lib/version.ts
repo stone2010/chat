@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.8.2';
+export const APP_VERSION = '1.8.3';
 
 /**
  * 版本自检：部署新版本后，仍停留在旧页面的标签页会自动刷新到最新构建，
