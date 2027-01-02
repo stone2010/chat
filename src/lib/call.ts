@@ -14,7 +14,7 @@ import { getStoredConfig, getSupabaseClient } from './supabaseClient';
 export const CALL_TOPIC = 'chat-call-hub';
 
 export type CallPhase = 'outgoing' | 'incoming' | 'connecting' | 'active';
-export type CallOutcome = 'completed' | 'declined' | 'canceled' | 'missed' | 'failed' | 'busy';
+export type CallOutcome = 'completed' | 'declined' | 'canceled' | 'missed' | 'failed' | 'busy' | 'offline';
 export type CallTransport = 'webrtc' | 'relay';
 
 export interface CallSnapshot {
@@ -728,8 +728,15 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
         }
         if (p.kind === 'reject' || p.kind === 'busy') {
           clearTimers(cur);
-          optsRef.current.onToast?.(p.kind === 'busy' ? '对方正在通话中' : '对方已拒绝');
-          endSession(p.kind === 'busy' ? 'busy' : 'declined');
+          const offline = p.kind === 'reject' && p.reason === 'offline';
+          optsRef.current.onToast?.(
+            p.kind === 'busy'
+              ? '对方正在通话中'
+              : offline
+                ? '小智设备不在线，请先唤醒板子或按一下对话键'
+                : '对方已拒绝',
+          );
+          endSession(p.kind === 'busy' ? 'busy' : offline ? 'offline' : 'declined');
           return;
         }
         if (p.kind === 'sdp') {

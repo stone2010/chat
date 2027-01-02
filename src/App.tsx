@@ -308,6 +308,8 @@ export function App() {
       text = '📞 无人接听';
     } else if (info.outcome === 'failed') {
       text = '📞 通话连接失败';
+    } else if (info.outcome === 'offline') {
+      text = '📞 对方不在线';
     }
     if (!text) return;
     try {
