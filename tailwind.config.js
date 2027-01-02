@@ -6,11 +6,11 @@ export default {
     extend: {
       colors: {
         brand: {
-          50: '#eef4ff',
-          100: '#d3e3fd',
-          500: '#0b57d0',
-          600: '#0848b5',
-          700: '#041e49',
+          50: '#eef2ff',
+          100: '#dce8fd',
+          500: '#4D6BFE',
+          600: '#3b59eb',
+          700: '#1e40af',
         },
         md: {
           bg: 'var(--md-bg)',

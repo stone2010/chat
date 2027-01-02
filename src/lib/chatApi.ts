@@ -48,6 +48,7 @@ export interface ChatBackend {
   getCurrentUserEmail(): string | null;
   authSignIn(email: string, password: string): Promise<AuthResult>;
   authSignUp(email: string, password: string, username: string): Promise<AuthResult>;
+  authSignInWithGithub(): Promise<AuthResult>;
   authSignInAnonymous(): Promise<AuthResult>;
   authVerifyEmailOtp(email: string, token: string): Promise<AuthResult>;
   authResendSignupOtp(email: string): Promise<AuthResult>;
@@ -184,6 +185,25 @@ export class SupabaseBackend implements ChatBackend {
     return 'https://stone2010.github.io/chat/';
   }
 
+  private oauthRedirectUrl(): string {
+    // 回到当前站点的聊天入口（GitHub Pages 为 /chat/?app=1，本地开发为 /?app=1）
+    const base = `${window.location.origin}${window.location.pathname.replace(/\/$/, '')}/`;
+    return `${base}?app=1`;
+  }
+
+  async authSignInWithGithub(): Promise<AuthResult> {
+    const { error } = await this.client.auth.signInWithOAuth({
+      provider: 'github',
+      options: {
+        redirectTo: this.oauthRedirectUrl(),
+        scopes: 'read:user',
+      },
+    });
+    if (error) return { ok: false, message: translateAuthError(error.message) };
+    // 成功时浏览器会跳转至 GitHub 授权页，回调后由 detectSessionInUrl 自动恢复会话
+    return { ok: true };
+  }
+
   async authSignUp(email: string, password: string, username: string): Promise<AuthResult> {
     const cleanEmail = email.trim().toLowerCase();
     const { data, error } = await this.client.auth.signUp({
@@ -266,8 +286,17 @@ export class SupabaseBackend implements ChatBackend {
     return { ok: true };
   }
 
+  private metaDisplayName(user: User | null): string | null {
+    const m = (user?.user_metadata || {}) as Record<string, unknown>;
+    const candidates = [m.full_name, m.user_name, m.preferred_username, m.name, m.username];
+    for (const c of candidates) {
+      if (typeof c === 'string' && c.trim()) return c.trim().slice(0, 24);
+    }
+    return null;
+  }
+
   private async ensureMyProfileExists(user: User) {
-    const metaName = (user.user_metadata?.username as string | undefined) || user.email?.split('@')[0] || `用户_${user.id.slice(0, 4)}`;
+    const metaName = this.metaDisplayName(user) || user.email?.split('@')[0] || `用户_${user.id.slice(0, 4)}`;
     const { error } = await this.client.from('chat_profiles').upsert(
       { id: user.id, username: metaName },
       { onConflict: 'id', ignoreDuplicates: true },
@@ -298,16 +327,20 @@ export class SupabaseBackend implements ChatBackend {
   }
 
   async getMyProfile(): Promise<UserProfile | null> {
-    const uid = await this.ensureUser();
-    const { data, error } = await this.client.from('chat_profiles').select('*').eq('id', uid).maybeSingle();
+    await this.ensureUser();
+    const { data: sessionData } = await this.client.auth.getSession();
+    const user = sessionData.session?.user || null;
+    const { data, error } = await this.client.from('chat_profiles').select('*').eq('id', user?.id || this.userId).maybeSingle();
     if (!error && data) return data as UserProfile;
     const fallback: UserProfile = {
-      id: uid,
-      username: this.email?.split('@')[0] || `用户_${uid.slice(0, 4)}`,
+      id: user?.id || this.userId!,
+      username: this.metaDisplayName(user) || this.email?.split('@')[0] || `用户_${(user?.id || this.userId || '').slice(0, 4)}`,
       bio: '',
-      avatar_color: '#0B57D0',
+      avatar_color: '#4D6BFE',
+      avatar_url: (user?.user_metadata?.avatar_url as string | undefined) || null,
     };
     await this.client.from('chat_profiles').upsert(fallback, { onConflict: 'id' });
+    await this.client.rpc('chat_join_lobby').then(() => undefined, () => undefined);
     return fallback;
   }
 
@@ -1420,6 +1453,9 @@ export class DemoBackend implements ChatBackend {
     return { ok: true };
   }
   async authSignUp() {
+    return { ok: true };
+  }
+  async authSignInWithGithub() {
     return { ok: true };
   }
   async authSignInAnonymous() {

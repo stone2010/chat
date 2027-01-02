@@ -54,7 +54,7 @@ function useIsDesktop(breakpoint = 960): boolean {
 type Screen = 'loading' | 'onboarding' | 'setup' | 'auth' | 'main';
 const DRAFT_PREFIX = 'chat_draft_v1:';
 const PENDING_INVITE_KEY = 'chat_pending_invite_uid';
-const APP_VERSION = '1.4.2';
+const APP_VERSION = '1.6.0';
 
 function shouldShowLandingInitially(): boolean {
   if (typeof window === 'undefined') return false;
@@ -1157,6 +1157,7 @@ export function App() {
           onAuthed={async () => { await setupBackendSession(backend).catch((e) => showToast(e?.message || '初始化失败，请确认已运行建表 SQL')); if (backendRef.current) applyPendingInviteIfNeeded(backendRef.current).catch(() => undefined); }}
           onOpenConfig={openConfigScreen}
           onBackHome={!isNativeAndroid && backend.mode !== 'demo' ? handleBackToLanding : undefined}
+          appVersion={APP_VERSION}
         />
         {toast && <Toast msg={toast} />}
       </>
@@ -1489,6 +1490,7 @@ export function App() {
           onClearScrollTarget={clearScrollTarget}
           onJumpToMessage={jumpToMessageProp}
           realtimeOk={realtimeOk}
+          appVersion={APP_VERSION}
           onProfileUpdated={sharedProfileProps.onProfileUpdated}
           onSignOut={handleSignOut}
           onOpenConfig={openConfigScreen}

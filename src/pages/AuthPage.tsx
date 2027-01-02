@@ -1,19 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import type { ChatBackend } from '../lib/chatApi';
 import { Icon } from '../components/Icon';
+import { GitHubMark } from '../components/GithubCard';
 
 interface Props {
   backend: ChatBackend;
   onAuthed: () => void;
   onOpenConfig: () => void;
   onBackHome?: () => void;
+  appVersion?: string;
 }
 
 type AuthMode = 'login' | 'register' | 'verify' | 'forgot' | 'forgot_reset';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onBackHome }) => {
+export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onBackHome, appVersion = '1.6.0' }) => {
   const [mode, setMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -40,6 +42,18 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
     setMode(m);
     setCode('');
     resetFeedback();
+  };
+
+  const githubLogin = async () => {
+    if (busy) return;
+    setBusy(true);
+    resetFeedback();
+    const res = await backend.authSignInWithGithub();
+    if (!res.ok) {
+      setBusy(false);
+      setMessage(res.message || 'GitHub 登录暂不可用，请确认已在 Supabase 控制台启用 GitHub 登录方式');
+    }
+    // 成功时页面会跳转到 GitHub 授权，无需处理后续
   };
 
   const submit = async (e: React.FormEvent) => {
@@ -162,82 +176,109 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
     forgot_reset: '设置新密码',
   };
   const subtitleMap: Record<AuthMode, string> = {
-    login: '使用邮箱账号继续你的对话',
-    register: '使用真实邮箱注册，完成验证后即可与好友聊天',
+    login: '用 GitHub 一键进入，或使用邮箱账号继续你的对话',
+    register: '用 GitHub 一键注册，或使用真实邮箱完成验证',
     verify: `验证码或确认链接已发往 ${email}`,
     forgot: '输入注册邮箱，我们将发送密码重置邮件',
     forgot_reset: '输入邮件中的验证码并设置新密码',
   };
 
   const inputClass =
-    'h-12 w-full rounded-xl border border-md-outline bg-md-surface px-4 text-[15px] text-md-on-surface transition placeholder:text-md-tertiary focus:border-md-primary focus:ring-2 focus:ring-md-primary/20';
+    'h-12 w-full rounded-xl border border-[#DADCE0] bg-white px-4 text-[15px] text-[#1F1F1F] transition placeholder:text-[#9aa0a6] focus:border-[#4D6BFE] focus:ring-2 focus:ring-[#4D6BFE]/20';
 
   return (
-    <div className="h-full w-full overflow-y-auto bg-md-bg pt-safe">
-      <div className="mx-auto flex min-h-full w-full max-w-[420px] flex-col justify-center px-4 py-8">
+    <div className="h-full w-full overflow-y-auto bg-[#F7F6F2] pt-safe text-[#1F1F1F] antialiased selection:bg-[#D3E3FD]">
+      <div className="mx-auto flex min-h-full w-full max-w-[440px] flex-col justify-center px-4 py-8">
         {onBackHome && (
           <div className="mb-3 flex justify-start">
             <button
               type="button"
               data-testid="auth-back-home"
               onClick={onBackHome}
-              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-md-card px-3.5 text-[13px] font-medium text-md-secondary shadow-sm ring-1 ring-md-outline-variant transition hover:text-md-on-surface"
+              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-white px-3.5 text-[13px] font-medium text-[#5F6368] shadow-sm ring-1 ring-[#1F1F1F]/[0.08] transition hover:text-[#1F1F1F]"
             >
               <span aria-hidden="true">←</span> 返回首页
             </button>
           </div>
         )}
-        <div className="rounded-3xl border border-md-outline-variant bg-md-card p-6 shadow-[0_1px_3px_rgba(0,0,0,0.04)] sm:p-8">
-          <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-md-primary-bg text-md-on-primary">
-              <Icon name="chat_bubble" size={24} filled />
+        <div className="rounded-[32px] border border-[#1F1F1F]/[0.06] bg-white p-6 shadow-[0_20px_50px_-24px_rgba(31,31,31,0.16)] sm:p-8">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#4D6BFE] text-white shadow-sm">
+                <Icon name="chat_bubble" size={20} filled />
+              </span>
+              <span className="text-[22px] font-semibold tracking-tight text-[#1F1F1F]">Chat</span>
             </div>
-            <span className="text-[20px] font-medium tracking-tight text-md-on-surface">Chat</span>
+            <span className="rounded-full border border-[#1F1F1F]/15 px-2.5 py-0.5 font-mono text-[10px] font-medium tracking-wider text-[#5F6368]">
+              LAB · v{appVersion}
+            </span>
           </div>
 
-          <h1 className="mt-6 text-[28px] font-normal tracking-tight text-md-on-surface">{titleMap[mode]}</h1>
-          <p className="mt-1.5 break-all text-[14px] text-md-secondary">{subtitleMap[mode]}</p>
+          <p className="mt-6 font-serif text-[15px] italic tracking-tight text-[#4D6BFE]">Less noise. More connection.</p>
+          <h1 className="mt-1.5 text-[30px] font-semibold leading-tight tracking-[-0.03em] text-[#1F1F1F]">{titleMap[mode]}</h1>
+          <p className="mt-1.5 break-all text-[14px] leading-relaxed text-[#5F6368]">{subtitleMap[mode]}</p>
 
           {(mode === 'login' || mode === 'register') && (
-            <div className="mt-6 flex rounded-full bg-md-container p-1">
+            <>
+              {/* GitHub 直接登录：无需邮箱、密码或验证码 */}
               <button
                 type="button"
-                onClick={() => switchMode('login')}
-                className={`h-10 flex-1 rounded-full text-[14px] font-medium transition ${
-                  mode === 'login' ? 'bg-md-sel text-md-on-sel shadow-sm' : 'text-md-secondary hover:text-md-on-surface'
-                }`}
+                data-testid="auth-github-btn"
+                onClick={githubLogin}
+                disabled={busy}
+                className="mt-7 flex h-[52px] w-full items-center justify-center gap-2.5 rounded-full bg-[#1F1F1F] text-[15px] font-medium text-white shadow-sm transition hover:bg-[#3c4043] active:scale-[0.99] disabled:opacity-60"
               >
-                登录
+                <GitHubMark size={20} />
+                <span>使用 GitHub 一键登录</span>
               </button>
-              <button
-                type="button"
-                onClick={() => switchMode('register')}
-                className={`h-10 flex-1 rounded-full text-[14px] font-medium transition ${
-                  mode === 'register' ? 'bg-md-sel text-md-on-sel shadow-sm' : 'text-md-secondary hover:text-md-on-surface'
-                }`}
-              >
-                注册
-              </button>
-            </div>
+              <p className="mt-2 text-center text-[12px] text-[#8a8f98]">无需邮箱、密码或验证码，授权后即刻进入</p>
+
+              <div className="my-5 flex items-center gap-3">
+                <span className="h-px flex-1 bg-[#1F1F1F]/[0.08]" />
+                <span className="text-[11px] font-medium tracking-wider text-[#9aa0a6]">或使用邮箱</span>
+                <span className="h-px flex-1 bg-[#1F1F1F]/[0.08]" />
+              </div>
+
+              <div className="flex rounded-full bg-[#F3F4F6] p-1">
+                <button
+                  type="button"
+                  onClick={() => switchMode('login')}
+                  className={`h-9 flex-1 rounded-full text-[13px] font-medium transition ${
+                    mode === 'login' ? 'bg-[#1F1F1F] text-white shadow-sm' : 'text-[#5F6368] hover:text-[#1F1F1F]'
+                  }`}
+                >
+                  登录
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchMode('register')}
+                  className={`h-9 flex-1 rounded-full text-[13px] font-medium transition ${
+                    mode === 'register' ? 'bg-[#1F1F1F] text-white shadow-sm' : 'text-[#5F6368] hover:text-[#1F1F1F]'
+                  }`}
+                >
+                  注册
+                </button>
+              </div>
+            </>
           )}
 
           {mode === 'verify' && (
-            <div className="mt-5 rounded-2xl bg-md-container px-4 py-3 text-[12px] leading-relaxed text-md-secondary">
+            <div className="mt-5 rounded-2xl bg-[#E8F0FE] px-4 py-3 text-[12px] leading-relaxed text-[#3c4043]">
               <div className="flex items-start gap-2">
-                <Icon name="mark_email_read" size={18} className="mt-0.5 shrink-0 text-md-primary" />
+                <Icon name="mark_email_read" size={18} className="mt-0.5 shrink-0 text-[#4D6BFE]" />
                 <span>方式一：在下方输入邮件里的验证码（支持跨设备验证）。</span>
               </div>
               <div className="mt-1.5 flex items-start gap-2">
-                <Icon name="link" size={18} className="mt-0.5 shrink-0 text-md-primary" />
+                <Icon name="link" size={18} className="mt-0.5 shrink-0 text-[#4D6BFE]" />
                 <span>方式二：直接点击邮件中的确认按钮，跳回 Chat 页面后会自动完成登录。</span>
               </div>
             </div>
           )}
 
-          <form onSubmit={submit} className="mt-6 space-y-4">
+          <form onSubmit={submit} className="mt-5 space-y-4">
             {mode === 'register' && (
               <div>
-                <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">昵称（选填）</label>
+                <label className="mb-1.5 block text-[12px] font-medium text-[#5F6368]">昵称（选填）</label>
                 <input
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
@@ -250,7 +291,7 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
 
             {(mode === 'login' || mode === 'register' || mode === 'forgot') && (
               <div>
-                <label className="mb-1.5 block text-[12px] font-medium text-md-secondary">邮箱</label>
+                <label className="mb-1.5 block text-[12px] font-medium text-[#5F6368]">邮箱</label>
                 <input
                   type="email"
                   value={email}
@@ -267,7 +308,7 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
             {(mode === 'verify' || mode === 'forgot_reset') && (
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
-                  <label className="text-[12px] font-medium text-md-secondary">邮件验证码</label>
+                  <label className="text-[12px] font-medium text-[#5F6368]">邮件验证码</label>
                   <button
                     type="button"
                     onClick={async () => {
@@ -286,7 +327,7 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
                       }
                     }}
                     disabled={busy || cooldown > 0}
-                    className="text-[12px] font-medium text-md-primary disabled:opacity-50"
+                    className="text-[12px] font-medium text-[#4D6BFE] disabled:opacity-50"
                   >
                     {cooldown > 0 ? `${cooldown}s 后可重发` : '重新发送邮件'}
                   </button>
@@ -307,12 +348,12 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
             {(mode === 'login' || mode === 'register' || mode === 'forgot_reset') && (
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
-                  <label className="text-[12px] font-medium text-md-secondary">{mode === 'forgot_reset' ? '新密码' : '密码'}</label>
+                  <label className="text-[12px] font-medium text-[#5F6368]">{mode === 'forgot_reset' ? '新密码' : '密码'}</label>
                   {mode === 'login' && (
                     <button
                       type="button"
                       onClick={() => switchMode('forgot')}
-                      className="text-[12px] font-medium text-md-primary hover:opacity-80"
+                      className="text-[12px] font-medium text-[#4D6BFE] hover:opacity-80"
                     >
                       忘记密码？
                     </button>
@@ -331,7 +372,7 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
                     type="button"
                     onClick={() => setShowPassword((s) => !s)}
                     aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                    className="absolute top-1/2 right-2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-md-secondary hover:bg-md-container"
+                    className="absolute top-1/2 right-2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-[#5F6368] hover:bg-[#F3F4F6]"
                   >
                     <Icon name={showPassword ? 'visibility_off' : 'visibility'} size={20} />
                   </button>
@@ -340,12 +381,12 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
             )}
 
             {info && (
-              <div className="rounded-2xl border border-[#1e8e3e]/25 bg-[#1e8e3e]/10 px-4 py-3 text-[13px] leading-relaxed text-[#137333] dark:text-[#6dd58c] whitespace-pre-line">
+              <div className="rounded-2xl border border-[#1e8e3e]/25 bg-[#E6F4EA] px-4 py-3 text-[13px] leading-relaxed text-[#137333] whitespace-pre-line">
                 {info}
               </div>
             )}
             {message && (
-              <div className="rounded-2xl bg-md-error-container px-4 py-3 text-[13px] leading-relaxed text-md-on-error-container whitespace-pre-line">
+              <div className="rounded-2xl border border-[#C5221F]/20 bg-[#FCE8E6] px-4 py-3 text-[13px] leading-relaxed text-[#8c1d18] whitespace-pre-line">
                 {message}
               </div>
             )}
@@ -353,7 +394,7 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
             <button
               type="submit"
               disabled={busy}
-              className="h-11 w-full rounded-full bg-md-primary-bg text-[15px] font-medium text-md-on-primary transition hover:opacity-90 disabled:opacity-60"
+              className="h-[50px] w-full rounded-full bg-[#4D6BFE] text-[15px] font-medium text-white shadow-[0_10px_24px_-10px_rgba(77,107,254,0.55)] transition hover:bg-[#3b59eb] disabled:opacity-60"
             >
               {busy
                 ? '请稍候…'
@@ -376,36 +417,36 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
                 setMessage(null);
                 setInfo('点击下方「重新发送邮件」获取新的验证邮件，或直接点击旧邮件中的链接。');
               }}
-              className="mt-3 h-10 w-full rounded-full border border-md-primary text-[14px] font-medium text-md-primary hover:bg-md-container"
+              className="mt-3 h-10 w-full rounded-full border border-[#4D6BFE] text-[14px] font-medium text-[#4D6BFE] hover:bg-[#E8F0FE]"
             >
               前往验证邮箱（{email}）
             </button>
           )}
 
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-md-outline-variant pt-4">
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#1F1F1F]/[0.07] pt-4">
             {mode === 'login' || mode === 'register' ? (
               <button
                 onClick={anonymous}
                 disabled={busy}
-                className="h-10 rounded-full px-4 text-[14px] font-medium text-md-primary transition hover:bg-md-sel/40 disabled:opacity-60"
+                className="h-10 rounded-full px-4 text-[14px] font-medium text-[#4D6BFE] transition hover:bg-[#E8F0FE] disabled:opacity-60"
               >
                 匿名体验
               </button>
             ) : (
               <button
                 onClick={() => switchMode('login')}
-                className="h-10 rounded-full px-3 text-[14px] font-medium text-md-primary transition hover:bg-md-sel/40"
+                className="h-10 rounded-full px-3 text-[14px] font-medium text-[#4D6BFE] transition hover:bg-[#E8F0FE]"
               >
                 ← 返回登录
               </button>
             )}
-            <button onClick={onOpenConfig} className="h-10 rounded-full px-3 text-[13px] text-md-secondary transition hover:text-md-on-surface">
+            <button onClick={onOpenConfig} className="h-10 rounded-full px-3 text-[13px] text-[#5F6368] transition hover:text-[#1F1F1F]">
               服务器设置
             </button>
           </div>
         </div>
 
-        <p className="mt-5 text-center text-[12px] text-md-tertiary">支持网页与 Android 客户端实时互通 · 邮箱验证保障账号安全</p>
+        <p className="mt-5 text-center text-[12px] text-[#8a8f98]">支持网页与 Android 客户端实时互通 · GitHub 一键登录 / 邮箱验证</p>
       </div>
     </div>
   );

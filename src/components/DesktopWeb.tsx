@@ -71,6 +71,7 @@ interface DesktopWebProps {
   onJumpToMessage: (msgId: string, convId?: string) => void;
   onRemoveMember?: (userId: string) => void;
   realtimeOk?: boolean;
+  appVersion?: string;
 }
 
 function sameGroup(prev: MessageItem | undefined, cur: MessageItem): boolean {
@@ -142,6 +143,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   onJumpToMessage,
   onRemoveMember,
   realtimeOk,
+  appVersion = '1.6.0',
 }) => {
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
@@ -547,11 +549,11 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
         <div className="h-14 shrink-0 px-4 flex items-center justify-between border-b border-dw-border">
           <button type="button" onClick={() => onChangeTab('chats')} className="flex items-center gap-2.5 focus:outline-none group">
             <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-brand-500 text-white shadow-sm transition-transform group-hover:scale-105">
-              <Icon name="chat_bubble" size={17} />
+              <Icon name="chat_bubble" size={17} filled />
             </span>
-            <span className="font-semibold text-[17px] tracking-tight text-md-on-surface">Chat</span>
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold tracking-wider bg-md-container text-md-tertiary">
-              {isDemo ? '演示' : 'LAB'}
+            <span className="font-semibold text-[21px] tracking-tight text-md-on-surface">Chat</span>
+            <span className="rounded-full border border-[#1F1F1F]/15 px-2 py-0.5 font-mono text-[9px] font-medium tracking-wider text-md-tertiary">
+              {isDemo ? 'DEMO' : `LAB · v${appVersion}`}
             </span>
           </button>
           <div className="relative">
@@ -844,16 +846,19 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
             </div>
           </>
         ) : !activeConversation ? (
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-md-surface px-6 text-center">
-            <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-md-container text-md-tertiary">
-              <Icon name="forum" size={28} />
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-md-bg px-6 text-center">
+            <div className="w-full max-w-[420px] rounded-[32px] bg-gradient-to-br from-[#DCE8FD] via-[#E4EEFD] to-[#E6F4EA] p-8 shadow-[0_20px_50px_-24px_rgba(30,60,120,0.18)]">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-white text-brand-500 shadow-sm">
+                <Icon name="chat_bubble" size={28} filled />
+              </div>
+              <p className="landing-serif mt-5 text-[18px] italic tracking-tight text-brand-500">Less noise. More connection.</p>
+              <h1 className="mt-1 text-[26px] font-semibold tracking-[-0.03em] text-[#1F1F1F]">聊得简单，也聊得高级。</h1>
+              <p className="mt-2.5 text-[13px] leading-relaxed text-[#5F6368]">选择一个会话开始聊天 · 按 Ctrl + K 可搜索联系人或聊天记录</p>
+              <button onClick={onRetryLobby}
+                className="mt-6 h-11 rounded-full bg-brand-500 px-6 text-[14px] font-medium text-white shadow-[0_10px_24px_-10px_rgba(77,107,254,0.55)] transition hover:bg-brand-600">
+                进入公共大厅
+              </button>
             </div>
-            <p className="mt-4 text-[14px] text-md-secondary">选择一个会话开始聊天</p>
-            <p className="mt-1 text-[12px] text-md-tertiary">按 Ctrl + K 可搜索联系人或聊天记录</p>
-            <button onClick={onRetryLobby}
-              className="mt-5 h-9 rounded-xl border border-dw-border bg-md-surface px-4 text-[13px] font-medium text-brand-500 transition hover:bg-md-container">
-              进入公共大厅
-            </button>
           </div>
         ) : (
           <>
@@ -1146,12 +1151,12 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                   {uploading && <span className="px-2 text-[12px] font-medium text-brand-500 shrink-0">上传中…</span>}
                   <button type="submit" disabled={!draft.trim()}
                     aria-label="发送" title="发送（Enter）"
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition active:scale-95 ${
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition active:scale-95 ${
                       draft.trim()
-                        ? 'bg-brand-500 text-white shadow-sm hover:bg-blue-700'
+                        ? 'bg-brand-500 text-white shadow-sm hover:bg-brand-600'
                         : 'cursor-default bg-md-container text-md-tertiary'
                     }`}>
-                    <Icon name="send" size={17} />
+                    <Icon name="send" size={16} />
                   </button>
                 </form>
               </div>

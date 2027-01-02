@@ -152,58 +152,62 @@ textarea {
   }
 }
 
-/* 桌面网页版（chat.html 风格：暖纸白 + 品牌蓝，仅作用于桌面端，不影响手机 App） */
+/* 桌面网页版（对齐展示页 LandingPage：暖纸 #F7F6F2 + 品牌蓝 #4D6BFE，仅作用于桌面端，不影响手机 App） */
 .dw-scope {
-  --md-bg: #FAF9F6;
+  --md-bg: #F7F6F2;
   --md-surface: #FFFFFF;
   --md-card: #FFFFFF;
-  --md-container: #F4F4F5;
-  --md-container-high: #E4E4E7;
-  --md-rail: #FAF9F6;
-  --md-sel: #EEF4FF;
-  --md-on-sel: #1E40AF;
-  --md-primary: #2563EB;
-  --md-primary-bg: #2563EB;
+  --md-container: #F3F4F6;
+  --md-container-high: #ECEBE6;
+  --md-rail: #FCFCFB;
+  --md-sel: #E8EEFD;
+  --md-on-sel: #1F1F1F;
+  --md-primary: #4D6BFE;
+  --md-primary-bg: #4D6BFE;
   --md-on-primary: #FFFFFF;
-  --md-text: #18181B;
-  --md-text-2: #52525B;
-  --md-text-3: #A1A1AA;
-  --md-outline: #D4D4D8;
-  --md-outline-variant: #E4E4E7;
-  --md-bubble-mine: #2563EB;
+  --md-text: #1F1F1F;
+  --md-text-2: #5F6368;
+  --md-text-3: #8A8F98;
+  --md-outline: #DADCE0;
+  --md-outline-variant: #EBEAE5;
+  --md-bubble-mine: #4D6BFE;
   --md-bubble-mine-text: #FFFFFF;
-  --md-bubble-other: #F4F4F5;
-  --dw-ink: #18181B;
-  --dw-paper: #FAF9F6;
-  --dw-border: #E4E4E7;
+  --md-bubble-other: #F3F4F6;
+  --dw-ink: #1F1F1F;
+  --dw-paper: #F7F6F2;
+  --dw-border: #EBEAE5;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+.dw-scope .landing-serif {
+  font-family: Georgia, "Times New Roman", "Songti SC", serif;
 }
 .dark .dw-scope {
   --md-bg: #0F1115;
-  --md-surface: #14171D;
-  --md-card: #18181B;
-  --md-container: #27272A;
-  --md-container-high: #3F3F46;
-  --md-rail: #14171D;
+  --md-surface: #161B22;
+  --md-card: #1C2129;
+  --md-container: #22272E;
+  --md-container-high: #30363D;
+  --md-rail: #131820;
   --md-sel: #1E3A8A;
   --md-on-sel: #DBEAFE;
-  --md-primary: #60A5FA;
-  --md-primary-bg: #2563EB;
+  --md-primary: #7C96FF;
+  --md-primary-bg: #4D6BFE;
   --md-on-primary: #FFFFFF;
-  --md-text: #F4F4F5;
-  --md-text-2: #A1A1AA;
-  --md-text-3: #71717A;
-  --md-outline: #3F3F46;
-  --md-outline-variant: #27272A;
-  --md-bubble-mine: #2563EB;
+  --md-text: #E6EDF3;
+  --md-text-2: #9AA4B2;
+  --md-text-3: #6E7681;
+  --md-outline: #3D444D;
+  --md-outline-variant: #262C36;
+  --md-bubble-mine: #4D6BFE;
   --md-bubble-mine-text: #FFFFFF;
-  --md-bubble-other: #27272A;
-  --dw-ink: #F4F4F5;
+  --md-bubble-other: #22272E;
+  --dw-ink: #E6EDF3;
   --dw-paper: #0F1115;
-  --dw-border: #27272A;
+  --dw-border: #262C36;
 }
 .dw-scope .dw-shadow-card {
-  box-shadow: 0 10px 32px rgba(24, 24, 27, 0.06), 0 2px 8px rgba(24, 24, 27, 0.03);
+  box-shadow: 0 20px 50px -24px rgba(31, 31, 31, 0.16), 0 2px 8px rgba(31, 31, 31, 0.03);
 }
 .dark .dw-scope .dw-shadow-card {
-  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.35), 0 2px 8px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 20px 50px -24px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.2);
 }
