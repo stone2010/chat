@@ -77,6 +77,9 @@ import mark_email_read from "@material-symbols/svg-400/rounded/mark_email_read.s
 import lock_reset from "@material-symbols/svg-400/rounded/lock_reset.svg?raw";
 import contact_mail from "@material-symbols/svg-400/rounded/contact_mail.svg?raw";
 import mic from "@material-symbols/svg-400/rounded/mic.svg?raw";
+import mic_off from "@material-symbols/svg-400/rounded/mic_off.svg?raw";
+import call from "@material-symbols/svg-400/rounded/call.svg?raw";
+import call_end from "@material-symbols/svg-400/rounded/call_end.svg?raw";
 import graphic_eq from "@material-symbols/svg-400/rounded/graphic_eq.svg?raw";
 import stop_circle from "@material-symbols/svg-400/rounded/stop_circle.svg?raw";
 
@@ -148,6 +151,9 @@ const RAW_MAP = {
   lock_reset,
   contact_mail,
   mic,
+  mic_off,
+  call,
+  call_end,
   graphic_eq,
   stop_circle,
 } as const;
