@@ -21,8 +21,8 @@ import io.github.stone2010.chat.R;
 
 public class ChatKeepAliveService extends Service {
     public static final String CHANNEL_SERVICE = "chat_service";
-    /** 升级渠道 ID，避免旧版本/用户误设的低优先级或免打扰设置导致不弹横幅、无角标 */
-    public static final String CHANNEL_MESSAGES = "chat_messages_v2";
+    /** v3 渠道：避免 v2 在澎湃/鸿蒙上已被降级为无横幅或静音且系统不允许代码升级渠道配置 */
+    public static final String CHANNEL_MESSAGES = "chat_messages_v3";
     public static final int NOTIFICATION_ID = 1001;
 
     public static volatile boolean isRunning = false;
@@ -41,7 +41,7 @@ public class ChatKeepAliveService extends Service {
             "后台连接保活",
             NotificationManager.IMPORTANCE_MIN
         );
-        serviceChannel.setDescription("用于保持后台实时消息连接的前台服务通知（默认静音、不显示角标）");
+        serviceChannel.setDescription("保持后台实时消息在线（静音、不显示角标）");
         serviceChannel.setShowBadge(false);
         serviceChannel.enableLights(false);
         serviceChannel.enableVibration(false);
@@ -49,10 +49,10 @@ public class ChatKeepAliveService extends Service {
 
         NotificationChannel msgChannel = new NotificationChannel(
             CHANNEL_MESSAGES,
-            "新消息提醒",
+            "新消息提醒（横幅·铃声）",
             NotificationManager.IMPORTANCE_HIGH
         );
-        msgChannel.setDescription("好友或群聊新消息横幅、铃声、震动提醒与桌面红点角标");
+        msgChannel.setDescription("IM 社交通信新消息：悬浮横幅、提示音、震动、锁屏显示与桌面红点角标");
         msgChannel.enableLights(true);
         msgChannel.setLightColor(Color.parseColor("#2E52FF"));
         msgChannel.enableVibration(true);
@@ -146,12 +146,10 @@ public class ChatKeepAliveService extends Service {
     private void releaseLocks() {
         try {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        } catch (Exception ignored) {
-        }
+        } catch (Exception ignored) {}
         try {
             if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
-        } catch (Exception ignored) {
-        }
+        } catch (Exception ignored) {}
         wakeLock = null;
         wifiLock = null;
     }

@@ -166,6 +166,15 @@ export interface KeepAliveStatus {
   autostartSupported: boolean;
   autostartRequired?: boolean;
   autostartConfirmed?: boolean;
+  channelImportance?: number;
+  bannerEnabled?: boolean;
+  badgeChannelEnabled?: boolean;
+  isXiaomi?: boolean;
+  isHyperOS?: boolean;
+  isHuawei?: boolean;
+  focusProtocol?: number;
+  focusSupported?: boolean;
+  focusPermitted?: boolean;
 }
 
 export function formatMessagePreview(m: {

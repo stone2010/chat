@@ -14,6 +14,7 @@ import {
   syncNativeAuthFromBackend,
   restoreAuthFromNative,
   setNativeBadgeCount,
+  setNativeActiveConversation,
   markNativeConversationRead,
   clearNativeAuthAndNotifications,
   setKeepAliveEnabled,
@@ -607,7 +608,9 @@ export function App() {
         const muted = !!conv?.muted;
         if (msg.sender_id !== myId && !muted && (document.hidden || msg.conversation_id !== activeConvRef.current)) {
           const title = conv && conv.type === 'group' ? `${msg.sender_name || '好友'} · ${conv.name}` : `${msg.sender_name || '好友'} · Chat`;
-          notifyNewMessage(title, formatMessagePreview(msg) || '[消息]', msg.conversation_id, { createdAtIso: msg.created_at }).catch(() => undefined);
+          const uInConv = (conv?.unreadCount || 0) + 1;
+          const totalU = convsRef.current.reduce((acc, c) => acc + (c.muted ? 0 : c.unreadCount || 0), 0) + 1;
+          notifyNewMessage(title, formatMessagePreview(msg) || '[消息]', msg.conversation_id, { createdAtIso: msg.created_at, unreadCount: uInConv, totalUnread: totalU }).catch(() => undefined);
         }
         scheduleConversationsRefresh();
       },
@@ -785,6 +788,21 @@ export function App() {
     });
     return () => sub.data.subscription.unsubscribe();
   }, [backend, screen]);
+
+  // 同步「当前正在查看的会话」给原生通知器：正在看的会话不弹横幅，其他会话照常提醒
+  useEffect(() => {
+    if (!isNativeAndroid) return;
+    const syncViewing = () => {
+      const viewing = screenRef.current === 'main' && !document.hidden ? (activeConvRef.current || '') : '';
+      setNativeActiveConversation(viewing);
+    };
+    syncViewing();
+    document.addEventListener('visibilitychange', syncViewing);
+    return () => {
+      document.removeEventListener('visibilitychange', syncViewing);
+      setNativeActiveConversation('');
+    };
+  }, [activeConvId, screen]);
 
   // Notification taps
   useEffect(() => {

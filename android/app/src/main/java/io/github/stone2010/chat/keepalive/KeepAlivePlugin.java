@@ -107,6 +107,29 @@ public class KeepAlivePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setActiveConversation(PluginCall call) {
+        String convId = call.getString("conversationId", "");
+        NativeMessageNotifier.setActiveViewingConversation(getContext(), convId);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void sendTestNotification(PluginCall call) {
+        Context ctx = getContext();
+        ChatKeepAliveService.createNotificationChannels(ctx);
+        NativeMessageNotifier.postMessageNotification(
+            ctx,
+            "test_preview_conv",
+            "测试好友",
+            "这是一条测试消息：横幅、铃声、焦点通知与红点角标已触发！",
+            3,
+            3,
+            false
+        );
+        call.resolve();
+    }
+
+    @PluginMethod
     public void setBadgeCount(PluginCall call) {
         int count = call.getInt("count", 0);
         BadgeHelper.setBadge(getContext(), count);
@@ -235,6 +258,10 @@ public class KeepAlivePlugin extends Plugin {
         String m = (Build.MANUFACTURER + " " + Build.BRAND).toLowerCase();
 
         if (m.contains("xiaomi") || m.contains("redmi") || m.contains("poco")) {
+            Intent opAuto = new Intent("miui.intent.action.OP_AUTO_START");
+            opAuto.setPackage("com.miui.securitycenter");
+            opAuto.putExtra("packageName", pkg);
+            candidates.add(opAuto);
             candidates.add(comp("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"));
         }
         if (m.contains("huawei") || m.contains("honor")) {
@@ -443,14 +470,19 @@ public class KeepAlivePlugin extends Plugin {
 
         NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         boolean notificationsEnabled = nm != null && nm.areNotificationsEnabled();
+        int channelImportance = NotificationManager.IMPORTANCE_HIGH;
+        boolean badgeChannelEnabled = true;
         if (notificationsEnabled && nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 android.app.NotificationChannel ch = nm.getNotificationChannel(ChatKeepAliveService.CHANNEL_MESSAGES);
-                if (ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE) {
-                    notificationsEnabled = false;
+                if (ch != null) {
+                    channelImportance = ch.getImportance();
+                    if (channelImportance == NotificationManager.IMPORTANCE_NONE) notificationsEnabled = false;
+                    badgeChannelEnabled = ch.canShowBadge();
                 }
             } catch (Throwable ignored) {}
         }
+        boolean bannerEnabled = notificationsEnabled && channelImportance >= NotificationManager.IMPORTANCE_HIGH;
 
         boolean serviceRunning = ChatKeepAliveService.isRunning || isServiceRunningSystem(ctx);
 
@@ -476,6 +508,15 @@ public class KeepAlivePlugin extends Plugin {
         obj.put("autostartSupported", autostartSupported);
         obj.put("autostartRequired", autostartSupported);
         obj.put("autostartConfirmed", prefs(ctx).getBoolean("autostart_user_confirmed", false));
+        obj.put("channelImportance", channelImportance);
+        obj.put("bannerEnabled", bannerEnabled);
+        obj.put("badgeChannelEnabled", badgeChannelEnabled);
+        obj.put("isXiaomi", PlatformUtils.isXiaomi());
+        obj.put("isHyperOS", PlatformUtils.isHyperOS());
+        obj.put("isHuawei", PlatformUtils.isHuaweiOrHonor());
+        obj.put("focusProtocol", PlatformUtils.focusProtocolVersion(ctx));
+        obj.put("focusSupported", PlatformUtils.isFocusProtocolSupported(ctx));
+        obj.put("focusPermitted", PlatformUtils.canShowMiFocus(ctx));
         return obj;
     }
 

@@ -17,26 +17,65 @@ import {
 } from '../lib/update';
 import { Icon } from './Icon';
 
+const AUTO_UPDATE_STORAGE_KEY = 'chat_auto_update_enabled_v184';
+
+export function getAutoUpdateEnabled(): boolean {
+  try {
+    return localStorage.getItem(AUTO_UPDATE_STORAGE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
 /**
- * 黄色新版本更新提示管理：
- * - 原生 App 每次冷启动自动检查并弹出黄色「发现新版本」提示，回前台间隔 4 小时补查；
- * - 检测到新版本后自动在后台预下载安装包；
- * - 用户只需点击一次「一键无感更新」：已预下载完成直接秒弹安装，未下完自动下载并在下完后自动拉起安装；
- * - 首次缺少「安装未知应用」权限时引导授权一次，返回 App 后自动继续安装。
+ * 自动更新 + 黄色新版本提示管理（默认开启自动更新）：
+ * - 每次冷启动自动检查新版本，发现新版本立即弹出醒目的黄色悬浮提示卡；
+ * - 默认「自动更新」开启：无需点击任何按钮，立即开始下载并在下载完成后自动调起系统安装界面；
+ * - 下载包下载完成前即可继续使用 App（悬浮卡片不遮挡全屏操作）；
+ * - 首次缺少「安装未知应用」权限时自动跳授权页，授权返回后自动接着下载/安装。
  */
 export const UpdateManager: React.FC = () => {
   const [info, setInfo] = useState<AppUpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [updating, setUpdating] = useState(false);
+  const [autoUpdate, setAutoUpdate] = useState<boolean>(getAutoUpdateEnabled);
   const [dl, setDl] = useState<UpdateDownloadState | null>(null);
   const [tip, setTip] = useState<string | null>(null);
   const tipTimer = useRef<number | undefined>(undefined);
+  const startedForVersionRef = useRef<string>('');
+  const autoUpdateRef = useRef<boolean>(autoUpdate);
+  autoUpdateRef.current = autoUpdate;
 
   const showTip = useCallback((msg: string, ms = 3500) => {
     setTip(msg);
     window.clearTimeout(tipTimer.current);
     tipTimer.current = window.setTimeout(() => setTip((cur) => (cur === msg ? null : cur)), ms);
   }, []);
+
+  const startUpdateNow = useCallback(
+    async (target: AppUpdateInfo, force = false) => {
+      if (!isNativeAndroid) {
+        window.open(target.apkUrl, '_blank', 'noopener,noreferrer');
+        setInfo(null);
+        return;
+      }
+      if (!force && !autoUpdateRef.current) return;
+      if (!force && startedForVersionRef.current === target.version) return;
+      startedForVersionRef.current = target.version;
+      setUpdating(true);
+      try {
+        const st = await startSeamlessAppUpdate(target.apkUrl, target.version);
+        setDl(st);
+      } catch {
+        setUpdating(false);
+        showTip('自动下载更新包失败，可点击立即更新重试', 3500);
+      }
+    },
+    [showTip],
+  );
+
+  const startUpdateRef = useRef(startUpdateNow);
+  startUpdateRef.current = startUpdateNow;
 
   const runCheck = useCallback(
     async (manual: boolean) => {
@@ -51,11 +90,15 @@ export const UpdateManager: React.FC = () => {
         }
         setInfo(found);
         setUpdating(false);
-        // 检测到新版本即自动后台预下载，点「一键无感更新」时可立即安装
+        // 默认行为：检测到新版本直接自动开始下载更新（不预下载空等点击）
         if (isNativeAndroid) {
-          prefetchAppUpdate(found.apkUrl, found.version).then((st) => {
-            if (st) setDl(st);
-          });
+          if (autoUpdateRef.current) {
+            startUpdateRef.current(found);
+          } else {
+            prefetchAppUpdate(found.apkUrl, found.version).then((st) => {
+              if (st) setDl(st);
+            });
+          }
         }
       } catch {
         if (manual) showTip('检查更新失败，请检查网络后重试', 3000);
@@ -71,17 +114,14 @@ export const UpdateManager: React.FC = () => {
 
   useEffect(() => {
     if (!isNativeAndroid) return;
-    // 每次冷启动都检查新版本并弹出黄色提示
-    const initial = window.setTimeout(() => runCheckRef.current(false), 2000);
-
+    const initial = window.setTimeout(() => runCheckRef.current(false), 1800);
     const onVis = () => {
       if (document.hidden) return;
-      if (Date.now() - getLastAutoCheckAt() > 4 * 3600 * 1000) {
+      if (Date.now() - getLastAutoCheckAtMs() > 2 * 3600 * 1000) {
         runCheckRef.current(false);
       }
     };
     document.addEventListener('visibilitychange', onVis);
-
     const onManual = () => runCheckRef.current(true);
     window.addEventListener(UPDATE_CHECK_EVENT, onManual);
     return () => {
@@ -91,7 +131,6 @@ export const UpdateManager: React.FC = () => {
     };
   }, []);
 
-  // 弹窗打开期间轮询预下载/更新进度
   useEffect(() => {
     if (!info || !isNativeAndroid) return;
     let cancelled = false;
@@ -105,58 +144,42 @@ export const UpdateManager: React.FC = () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [info]);
+  }, [!!info]);
 
-  const handleOneClickUpdate = async () => {
-    if (!info || updating) return;
-    if (!isNativeAndroid) {
-      window.open(info.apkUrl, '_blank', 'noopener,noreferrer');
-      setInfo(null);
+  function getLastAutoCheckAtMs(): number {
+    return getLastAutoCheckAt();
+  }
+
+  const handleManualUpdateClick = () => {
+    if (!info) return;
+    if (updating && dl?.state !== 'ready') {
+      // 已经在自动更新中，重新调起安装（若已下完）或提示稍候
+      startUpdateNow(info).catch(() => undefined);
       return;
     }
-    setUpdating(true);
-    try {
-      const st = await startSeamlessAppUpdate(info.apkUrl, info.version);
-      setDl(st);
-    } catch (e: any) {
-      setUpdating(false);
-      showTip(e?.message || '启动更新失败，正在改用浏览器下载', 3500);
-      try {
-        await openUpdateInBrowser(info.apkUrl);
-        setInfo(null);
-      } catch {
-        // ignore
-      }
-    }
+    startUpdateNow(info, true).catch(() => undefined);
   };
 
   const handleBrowserDownload = () => {
     if (!info) return;
     openUpdateInBrowser(info.apkUrl).catch(() => undefined);
-    setInfo(null);
+  };
+
+  const toggleAutoUpdate = () => {
+    const next = !autoUpdate;
+    setAutoUpdate(next);
+    try { localStorage.setItem(AUTO_UPDATE_STORAGE_KEY, next ? '1' : '0'); } catch {}
+    if (next && info) startUpdateNow(info, true).catch(() => undefined);
   };
 
   const progress = dl?.state === 'ready' ? 100 : Math.max(0, Math.min(100, dl?.progress ?? 0));
   const isReady = dl?.state === 'ready';
   const isDownloading = dl?.state === 'downloading';
 
-  let mainBtnText = '前往下载新版本';
-  if (isNativeAndroid) {
-    if (updating) {
-      mainBtnText = isReady ? '正在打开安装界面…' : `无感更新中 ${progress}%`;
-    } else if (isReady) {
-      mainBtnText = '一键无感更新（已预下载）';
-    } else {
-      mainBtnText = '一键无感更新';
-    }
-  }
-
-  let progressLabel = '正在后台为你预下载更新包…';
-  if (isReady) {
-    progressLabel = updating ? '安装包已就绪，正在打开系统安装界面…' : '更新包已预下载完成，点下方按钮秒装';
-  } else if (updating) {
-    progressLabel = '正在后台自动下载更新包…';
-  }
+  let statusLabel = '发现新版本，建议更新';
+  if (isReady) statusLabel = '已下载完成，正在打开系统安装界面…';
+  else if (isDownloading || updating) statusLabel = `正在自动下载更新包… ${progress}%`;
+  else if (autoUpdate) statusLabel = '准备自动下载更新…';
 
   return (
     <>
@@ -167,74 +190,66 @@ export const UpdateManager: React.FC = () => {
       )}
 
       {info && (
-        <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/45 p-5 backdrop-blur-[2px]">
-          <div className="w-full max-w-sm overflow-hidden rounded-3xl border-[3px] border-[#eab308] bg-[#fffbeb] shadow-2xl">
-            {/* 黄色提示头部 */}
-            <div className="bg-[#facc15] px-6 pb-4 pt-5">
-              <div className="flex items-center gap-3">
-                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-white/60 text-[#713f12]">
-                  <Icon name="warning" size={28} />
+        <div className="pointer-events-none fixed inset-x-0 top-0 z-[90] flex justify-center p-3 pt-safe" style={{ paddingTop: 'max(env(safe-area-inset-top, 0px), 12px)' }}>
+          <div className="pointer-events-auto w-full max-w-md overflow-hidden rounded-3xl border-[3px] border-[#eab308] bg-[#fffbeb] shadow-2xl">
+            <div className="bg-[#facc15] px-4 py-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/70 text-[#713f12]">
+                    <Icon name="refresh" size={22} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[15px] font-bold text-[#422006] truncate">发现新版本 v{info.version}</div>
+                    <div className="text-[12px] font-medium text-[#854d0e] truncate">{statusLabel}</div>
+                  </div>
                 </div>
-                <div>
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#854d0e]">新版本提醒</div>
-                  <h3 className="text-[20px] font-bold leading-tight text-[#422006]">发现新版本 v{info.version}</h3>
-                  <p className="mt-0.5 text-[12px] text-[#854d0e]">当前版本 v{info.currentVersion}，建议立即更新</p>
-                </div>
+                <button
+                  onClick={() => { setInfo(null); setUpdating(false); }}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/40 text-[#713f12]"
+                  aria-label="本次收起更新提示"
+                  title="收起提示（下次仍会自动检查更新）"
+                >
+                  <Icon name="close" size={18} />
+                </button>
               </div>
             </div>
 
-            <div className="px-6 pb-6 pt-4">
-              <div className="max-h-44 overflow-y-auto whitespace-pre-line rounded-2xl border border-[#fde047] bg-[#fef9c3] px-4 py-3 text-[13px] leading-relaxed text-[#713f12]">
-                {info.notes}
-              </div>
-
-              {/* 预下载 / 下载进度条 */}
-              {isNativeAndroid && (isDownloading || isReady || updating) && (
-                <div className="mt-4 rounded-2xl bg-[#fef3c7] px-4 py-3">
-                  <div className="flex items-center justify-between text-[12px] font-semibold text-[#854d0e]">
-                    <span>{progressLabel}</span>
-                    <span>{progress}%</span>
+            <div className="px-4 pb-3.5 pt-3">
+              {isNativeAndroid && (
+                <div className="mb-3">
+                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#fde68a]">
+                    <div className="h-full rounded-full bg-[#ca8a04] transition-all duration-300" style={{ width: `${progress}%` }} />
                   </div>
-                  <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-[#fde68a]">
-                    <div
-                      className="h-full rounded-full bg-[#eab308] transition-all duration-300"
-                      style={{ width: `${isReady ? 100 : progress}%` }}
-                    />
-                  </div>
-                  {updating && dl?.needPermission && (
+                  {dl?.needPermission && updating && (
                     <p className="mt-2 text-[12px] leading-snug text-[#b45309]">
-                      首次安装需要允许「安装未知应用」：在刚打开的系统页面里允许 Chat，返回本应用后会自动继续安装。
+                      首次安装需在刚打开的页面开启「允许安装未知应用」，返回后自动继续安装。
                     </p>
                   )}
                 </div>
               )}
 
-              <div className="mt-5 flex flex-col gap-2.5">
+              <div className="flex items-center gap-2">
                 <button
-                  onClick={handleOneClickUpdate}
-                  disabled={updating}
-                  className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[#eab308] text-[16px] font-bold text-[#422006] shadow-sm transition hover:bg-[#ca8a04] active:scale-[0.99] disabled:opacity-80"
+                  onClick={handleManualUpdateClick}
+                  className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-full bg-[#eab308] px-4 text-[14px] font-bold text-[#422006] active:scale-[0.99]"
                 >
-                  <Icon name={updating ? 'refresh' : 'check_circle'} size={20} />
-                  {mainBtnText}
+                  <Icon name="check_circle" size={18} />
+                  {isReady ? '立即安装' : isDownloading || updating ? '立即下载/安装' : '立即更新'}
                 </button>
-                <div className="flex items-center justify-between gap-2">
-                  <button
-                    onClick={() => {
-                      setInfo(null);
-                      setUpdating(false);
-                    }}
-                    className="h-10 rounded-full px-4 text-[14px] font-medium text-[#854d0e] hover:bg-[#fde68a]"
-                  >
-                    稍后再说
-                  </button>
-                  <button
-                    onClick={handleBrowserDownload}
-                    className="h-10 rounded-full px-4 text-[14px] font-medium text-[#a16207] hover:bg-[#fde68a]"
-                  >
-                    浏览器下载
-                  </button>
-                </div>
+                <button
+                  onClick={handleBrowserDownload}
+                  className="h-10 rounded-full border border-[#eab308] px-3.5 text-[12px] font-medium text-[#854d0e]"
+                >
+                  浏览器
+                </button>
+              </div>
+              <div className="mt-2 flex items-center justify-between text-[11px] text-[#854d0e]">
+                <button onClick={toggleAutoUpdate} className="flex items-center gap-1 py-1">
+                  <span className={`inline-flex h-4 w-7 items-center rounded-full px-0.5 ${autoUpdate ? 'bg-[#ca8a04]' : 'bg-[#d6d3d1]'}`}>
+                    <span className={`h-3 w-3 rounded-full bg-white transition-transform ${autoUpdate ? 'translate-x-3' : 'translate-x-0'}`} />
+                  </span>
+                  默认自动更新（有新版本直接更新）{autoUpdate ? '已开' : '已关'}
+                </button>
               </div>
             </div>
           </div>

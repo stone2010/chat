@@ -8,7 +8,7 @@ import { GithubCard, GitHubMark } from './GithubCard';
 import { ContactsSyncModal, GithubFriendsModal } from './CommunityModals';
 import { RobotSettingsModal } from './RobotSettingsModal';
 import { Icon, type IconName } from './Icon';
-import { isNativeAndroid, openMessageChannelSettings } from '../lib/keepAlive';
+import { isNativeAndroid, openMessageChannelSettings, openNotificationSettings } from '../lib/keepAlive';
 import { UPDATE_CHECK_EVENT } from '../lib/update';
 import { useVoiceRecorder } from '../lib/voice';
 import {
@@ -1751,16 +1751,28 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
             </span>
           </button>
           {isNativeAndroid && (
+            <>
             <button
               onClick={() => openMessageChannelSettings().catch(() => undefined)}
               className="flex w-full items-center justify-between border-t border-md-outline-variant px-5 py-4 text-left transition hover:bg-md-container/60"
             >
               <span className="text-left">
-                <span className="block text-[15px] font-medium text-md-on-surface">横幅通知与桌面红点设置</span>
-                <span className="mt-0.5 block text-[12px] text-md-secondary">若锁屏不弹横幅或桌面无红点，点此检查悬浮通知/角标开关</span>
+                <span className="block text-[15px] font-medium text-md-on-surface">横幅通知与焦点通知设置</span>
+                <span className="mt-0.5 block text-[12px] text-md-secondary">开启悬浮横幅、提示音；澎湃机型可开启焦点通知</span>
               </span>
               <Icon name="chevron_right" size={20} className="ml-2 shrink-0 text-md-tertiary" />
             </button>
+            <button
+              onClick={() => openNotificationSettings().catch(() => undefined)}
+              className="flex w-full items-center justify-between border-t border-md-outline-variant px-5 py-4 text-left transition hover:bg-md-container/60"
+            >
+              <span className="text-left">
+                <span className="block text-[15px] font-medium text-md-on-surface">桌面红点/角标开关设置</span>
+                <span className="mt-0.5 block text-[12px] text-md-secondary">小米/澎湃默认关闭角标权限，点此开启「显示桌面图标角标」</span>
+              </span>
+              <Icon name="chevron_right" size={20} className="ml-2 shrink-0 text-md-tertiary" />
+            </button>
+            </>
           )}
         </div>
 

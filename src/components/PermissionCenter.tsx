@@ -8,6 +8,8 @@ import {
   openAutoStartSettings,
   openBatteryOptimizationSettings,
   openNotificationSettings,
+  openMessageChannelSettings,
+  sendNativeTestNotification,
   requestBatteryOptimizationExemption,
   requestNotificationPermission,
   setAutostartConfirmed,
@@ -102,42 +104,88 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
         }
       >
         {has('notification') && (
-          <Row
-            title="消息通知"
-            desc="锁屏或切到其他应用时提醒新消息"
-            right={
-              status?.notificationsEnabled ? (
-                <div className="flex items-center gap-2">
-                  <span className="flex items-center gap-1.5 text-[13px] font-medium text-md-primary">
-                    <Icon name="check_circle" size={17} filled />
-                    已开启
-                  </span>
+          <>
+            <Row
+              title="消息通知与悬浮横幅"
+              desc={
+                !status?.notificationsEnabled
+                  ? '通知权限未开启，收不到任何系统提醒'
+                  : status?.bannerEnabled === false
+                    ? '通知已开启，但「悬浮/横幅提醒」未开启（不会有横幅弹出）'
+                    : status?.focusSupported
+                      ? '横幅提醒已开启，已适配澎湃焦点通知/超级岛参数'
+                      : '通知与横幅提醒均已开启'
+              }
+              right={
+                status?.notificationsEnabled && status?.bannerEnabled !== false ? (
+                  <div className="flex items-center gap-2">
+                    <span className="flex items-center gap-1 text-[13px] font-medium text-md-primary">
+                      <Icon name="check_circle" size={17} filled />
+                      已开启
+                    </span>
+                    <ActionButton
+                      label={busy === 'test' ? '…' : '测试'}
+                      outlined
+                      onClick={async () => {
+                        setBusy('test');
+                        try {
+                          await sendNativeTestNotification();
+                          showTip('已发送测试通知：请观察是否弹出横幅、听到铃声并看到桌面角标');
+                        } catch {
+                          showTip('测试通知发送失败，请检查通知渠道设置');
+                        }
+                        setBusy(null);
+                      }}
+                    />
+                  </div>
+                ) : (
                   <ActionButton
-                    label={busy === 'test' ? '…' : '测试'}
-                    outlined
+                    label={busy === 'notif' ? '…' : status?.notificationsEnabled ? '开横幅' : '去开启'}
                     onClick={async () => {
-                      setBusy('test');
-                      await notifyNewMessage('Chat', '测试通知：消息提醒工作正常');
+                      setBusy('notif');
+                      if (!status?.notificationsEnabled) {
+                        const ok = await requestNotificationPermission();
+                        if (ok && isNativeAndroid) openMessageChannelSettings().catch(() => undefined);
+                      } else if (isNativeAndroid) {
+                        openMessageChannelSettings().catch(() => undefined);
+                      }
+                      await refresh();
                       setBusy(null);
-                      showTip('已发送测试通知，请下拉通知栏查看');
                     }}
                   />
-                </div>
-              ) : (
-                <ActionButton
-                  label={busy === 'notif' ? '…' : '去开启'}
-                  onClick={async () => {
-                    setBusy('notif');
-                    const ok = await requestNotificationPermission();
-                    if (ok) await notifyNewMessage('Chat', '通知已开启');
-                    await refresh();
-                    setBusy(null);
-                  }}
+                )
+              }
+              onClick={isNativeAndroid && status?.notificationsEnabled ? openMessageChannelSettings : undefined}
+            />
+
+            {isNativeAndroid && (
+              <>
+                <Row
+                  title="悬浮通知 / 提示音 / 焦点通知"
+                  desc={
+                    status?.isXiaomi
+                      ? '在渠道设置里打开「悬浮通知」；若系统提供「焦点通知」开关请一并打开（未开焦点权限时自动降级横幅）'
+                      : status?.isHuawei
+                        ? '鸿蒙 4 默认关闭「横幅通知」且不能由应用代码强开，请在页面里开启「横幅通知」与「锁屏通知」'
+                        : '打开消息渠道的悬浮横幅、声音与震动开关'
+                  }
+                  right={<ActionButton label="去开启横幅" outlined onClick={() => openMessageChannelSettings().catch(() => undefined)} />}
                 />
-              )
-            }
-            onClick={isNativeAndroid && status?.notificationsEnabled ? openNotificationSettings : undefined}
-          />
+                <Row
+                  title="桌面图标红点/角标"
+                  desc={
+                    status?.isXiaomi
+                      ? '小米/澎湃「显示桌面图标角标」默认关闭！点此进入开启它（桌面显示圆点或数字可在桌面设置里切换）'
+                      : status?.isHuawei
+                        ? '点此进入「桌面图标角标」开关页开启；开启后新消息会在桌面图标右上角显示红点/数字'
+                        : '点此检查系统「桌面图标角标」开关是否已允许 Chat'
+                  }
+                  right={<ActionButton label="开启桌面角标" onClick={() => openNotificationSettings().catch(() => undefined)} />}
+                  onClick={() => openNotificationSettings().catch(() => undefined)}
+                />
+              </>
+            )}
+          </>
         )}
 
         {has('autostart') && isNativeAndroid && (

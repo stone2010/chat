@@ -33,6 +33,7 @@ public final class ApkInstaller {
 
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static Runnable watcherRunnable = null;
+    private static long lastInstallLaunchAt = 0L;
 
     private ApkInstaller() {}
 
@@ -135,7 +136,7 @@ public final class ApkInstaller {
         File f = apkFile(app);
         if (f.exists()) f.delete();
 
-        DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+        DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url + (url.contains("?") ? "&" : "?") + "_t=" + System.currentTimeMillis()));
         req.setTitle("Chat 新版本更新");
         req.setDescription("正在下载最新安装包…");
         req.setMimeType("application/vnd.android.package-archive");
@@ -147,8 +148,7 @@ public final class ApkInstaller {
         long id = dm.enqueue(req);
         sp.edit()
             .putLong(KEY_DOWNLOAD_ID, id)
-            .putString(KEY_TARGET_VERSION, version == null ? "" : version)
-            .apply();
+            .putString(KEY_TARGET_VERSION, version == null ? "" : version).putString("apk_done_notified_for", "").apply();
         registerDynamicReceiver(app);
         startWatcher(app);
         return id;
@@ -180,12 +180,9 @@ public final class ApkInstaller {
         }
 
         if (status == DownloadManager.STATUS_SUCCESSFUL) {
+            if (!isValidDownloadedApk(app)) { File f = apkFile(app); if (f.exists()) f.delete(); return "error"; }
             if (progress < 100) progress = 100;
-            notifyDoneNotification(app);
-            if (sp.getBoolean(KEY_AUTO_INSTALL, false) && canInstallPackages(app) && !ChatKeepAliveService.isAppInForeground) {
-                // 后台下完且允许安装：尝试直接拉起（前台时由前端/返回 App 自动拉起）
-                sp.edit().putBoolean(KEY_RESUME_INSTALL, true).apply();
-            }
+            if (!"1".equals(sp.getString("apk_done_notified_for", ""))) { sp.edit().putString("apk_done_notified_for", "1").apply(); notifyDoneNotification(app); }
         } else if (status == DownloadManager.STATUS_FAILED) {
             progress = -1;
         } else {
@@ -215,17 +212,35 @@ public final class ApkInstaller {
         return 0;
     }
 
-    private static void tryInstallNow(Context ctx) {
-        Context app = ctx.getApplicationContext();
+    private static boolean isValidDownloadedApk(Context app) {
         try {
-            if (!canInstallPackages(app)) {
-                prefs(app).edit().putBoolean(KEY_RESUME_INSTALL, true).apply();
-                openUnknownSourcesSettings(app);
-                return;
-            }
-            prefs(app).edit().putBoolean(KEY_RESUME_INSTALL, false).apply();
+            File f = apkFile(app);
+            if (!f.exists() || f.length() < 100000) return false;
+            PackageInfo arc = app.getPackageManager().getPackageArchiveInfo(f.getAbsolutePath(), 0);
+            if (arc == null || arc.packageName == null || !app.getPackageName().equals(arc.packageName)) return false;
+            PackageInfo cur = app.getPackageManager().getPackageInfo(app.getPackageName(), 0);
+            long arcCode = Build.VERSION.SDK_INT >= 28 ? arc.getLongVersionCode() : arc.versionCode;
+            long curCode = cur != null ? (Build.VERSION.SDK_INT >= 28 ? cur.getLongVersionCode() : cur.versionCode) : 0;
+            return arcCode > curCode;
+        } catch (Throwable t) { return false; }
+    }
+
+    private static synchronized void tryInstallNow(Context ctx) {
+        Context app = ctx.getApplicationContext();
+        long now = System.currentTimeMillis();
+        if (now - lastInstallLaunchAt < 8000L) return;
+        if (!canInstallPackages(app)) {
+            prefs(app).edit().putBoolean(KEY_RESUME_INSTALL, true).apply();
+            openUnknownSourcesSettings(app);
+            return;
+        }
+        try {
             installApk(app);
-        } catch (Exception ignored) {}
+            lastInstallLaunchAt = now;
+            prefs(app).edit().putBoolean(KEY_RESUME_INSTALL, false).apply();
+        } catch (Exception e) {
+            prefs(app).edit().putBoolean(KEY_RESUME_INSTALL, true).apply();
+        }
     }
 
     /** 回到 App 前台时调用：若此前有等待权限或后台完成的无感安装任务，自动弹出安装界面。 */
@@ -269,7 +284,7 @@ public final class ApkInstaller {
                 String st = refreshState(app);
                 SharedPreferences sp = prefs(app);
                 if ("ready".equals(st)) {
-                    if (sp.getBoolean(KEY_AUTO_INSTALL, false) && canInstallPackages(app) && ChatKeepAliveService.isAppInForeground) {
+                    if (sp.getBoolean(KEY_AUTO_INSTALL, false) && canInstallPackages(app)) {
                         // App 正在前台且已开启自动安装 -> 立即弹系统安装界面
                         tryInstallNow(app);
                     }

@@ -4,7 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { KeepAliveStatus } from './types';
 import { getStoredConfig } from './supabaseClient';
 
-export const MESSAGE_CHANNEL_ID = 'chat_messages_v2';
+export const MESSAGE_CHANNEL_ID = 'chat_messages_v3';
 
 export interface KeepAlivePluginApi {
   getStatus(): Promise<KeepAliveStatus>;
@@ -44,6 +44,8 @@ export interface KeepAlivePluginApi {
   }>;
   clearAuth(): Promise<void>;
   setBadgeCount(options: { count: number }): Promise<void>;
+  setActiveConversation(options: { conversationId: string }): Promise<void>;
+  sendTestNotification(): Promise<void>;
   markConversationRead(options: { conversationId: string; remainingUnread: number }): Promise<void>;
   getLaunchConversation(): Promise<{ conversationId: string }>;
   downloadAndInstall(options: { url: string }): Promise<{ started: boolean; needPermission: boolean; downloadId?: number }>;
@@ -149,7 +151,7 @@ export async function ensureNotificationChannels() {
     if (!ids.has(MESSAGE_CHANNEL_ID)) {
       await LocalNotifications.createChannel({
         id: MESSAGE_CHANNEL_ID,
-        name: '新消息提醒',
+        name: '新消息提醒（横幅·铃声）',
         description: '收到好友或群聊新消息时的横幅、声音与红点提醒',
         importance: 5, // IMPORTANCE_HIGH
         visibility: 1, // public on lock screen
@@ -286,6 +288,16 @@ export async function clearNativeAuthAndNotifications(): Promise<void> {
   } catch {
     // ignore
   }
+}
+
+export function setNativeActiveConversation(conversationId: string): void {
+  if (!isNativeAndroid) return;
+  KeepAliveNative.setActiveConversation({ conversationId }).catch(() => undefined);
+}
+
+export async function sendNativeTestNotification(): Promise<void> {
+  if (!isNativeAndroid) return notifyNewMessage('测试好友', '这是一条测试消息：横幅、铃声、焦点通知与红点角标已触发！');
+  await KeepAliveNative.sendTestNotification();
 }
 
 export function setNativeBadgeCount(count: number): void {
