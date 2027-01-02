@@ -43,6 +43,7 @@ interface CallSignal {
   callId: string;
   from: string;
   to: string;
+  toKind?: string;
   fromName?: string;
   kind: SignalKind;
   transport?: CallTransport;
@@ -342,6 +343,7 @@ interface Session {
   startedAt: number | null;
   muted: boolean;
   relay: RelayAudio | null;
+  relayUrl: string | null;
   timers: number[];
   ended: boolean;
 }
@@ -350,6 +352,8 @@ export interface UseVoiceCallOptions {
   enabled: boolean;
   myId: string;
   myName: string;
+  /** 我所在的会话 ID 列表：硬件呼出时邀请按会话寻址（to=会话 ID, toKind='conv'），据此判断是否找我 */
+  myConvIds?: string[];
   onEnd?: (info: CallEndInfo) => void;
   onToast?: (msg: string) => void;
 }
@@ -382,8 +386,12 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
       ch.on('broadcast', { event: 'call' }, (msg: any) => {
         const p = msg?.payload as CallSignal | undefined;
         if (!p || !p.callId || !p.kind) return;
-        if (p.to !== optsRef.current.myId) return;
-        if (p.from === optsRef.current.myId && p.reason !== 'answered_elsewhere') return;
+        const myId = optsRef.current.myId;
+        const forMe =
+          p.to === myId ||
+          (p.toKind === 'conv' && (optsRef.current.myConvIds || []).includes(p.to));
+        if (!forMe) return;
+        if (p.from === myId && p.reason !== 'answered_elsewhere') return;
         try {
           handlersRef.current.signal(p);
         } catch (e) {
@@ -643,7 +651,7 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
           direction: 'in',
           phase: 'incoming',
           transport: null,
-          device: false,
+          device: !!p.device,
           pc: null,
           localStream: null,
           pendingIce: [],
@@ -651,6 +659,7 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
           startedAt: null,
           muted: false,
           relay: null,
+          relayUrl: typeof p.relayUrl === 'string' && p.relayUrl ? p.relayUrl : null,
           timers: [],
           ended: false,
         };
@@ -836,6 +845,7 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
         startedAt: null,
         muted: false,
         relay: null,
+        relayUrl: null,
         timers: [],
         ended: false,
       };
@@ -879,6 +889,33 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
     const s = sessionRef.current;
     if (!s || s.phase !== 'incoming' || s.direction !== 'in') return;
     ringtoneRef.current.stop();
+    if (s.relayUrl) {
+      // 硬件呼出的来电（中转模式）：直接连语音桥 /relay 收发 16k PCM
+      s.transport = 'relay';
+      s.device = true;
+      s.phase = 'connecting';
+      sync();
+      sendSignal({ callId: s.callId, to: s.peerId, kind: 'accept', transport: 'relay' });
+      const relay = new RelayAudio(
+        s.relayUrl,
+        s.callId,
+        optsRef.current.myId,
+        () => markActive(s),
+        (m) => failSession(s, 'relay_failed', m),
+        () => {
+          if (s.ended) return;
+          const wasActive = !!s.startedAt;
+          endSession(wasActive ? 'completed' : 'failed');
+        },
+      );
+      s.relay = relay;
+      try {
+        await relay.connect();
+      } catch (e: any) {
+        failSession(s, 'relay_failed', e?.message || '无法连接语音通道');
+      }
+      return;
+    }
     try {
       await acquireMic(s);
     } catch (e: any) {

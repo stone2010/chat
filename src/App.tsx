@@ -329,6 +329,7 @@ export function App() {
     enabled: !!callMyId,
     myId: callMyId,
     myName: myProfile?.username || '',
+    myConvIds: conversations.map((c) => c.id),
     onEnd: handleCallEnd,
     onToast: showToast,
   });
