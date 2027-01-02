@@ -301,6 +301,54 @@ def probe_input(device=None, dur=0.35):
         return {'ok': False, 'rms': 0.0, 'peak': 0.0, 'err': str(e)[:120]}
 
 
+# 自动选麦时排除的虚拟/环回/独占设备名关键词
+_BAD_MIC = ('声音映射器', '立体声混音', 'stereo mix', 'mapper', 'loopback')
+
+
+def auto_pick_mic():
+    """脚本自动挑最可用的麦克风，无需用户操作：
+    优先真实物理麦克风与有信号的设备，选中的 id 写回配置持久化。
+    返回 (device_id 或 None, 说明文字)。"""
+    devs = list_input_devices()
+    if not devs:
+        return None, '未找到输入设备'
+    # 只探测可打开、非虚拟混音的设备；WDM-KS 独占设备常打不开，靠 probe 排除
+    cands = [d for d in devs if not any(k in d['name'].lower() for k in _BAD_MIC)]
+    best = None
+    for d in cands[:12]:
+        p = probe_input(d['id'], dur=0.16)
+        if not p.get('ok'):
+            continue
+        rms = p.get('rms', 0.0)
+        nm = d['name'].lower()
+        api = d['api'].lower()
+        score = 0.0
+        if rms > 0.0005:
+            score += 10 + min(20, rms * 500)      # 有真实信号最优先
+        elif rms > 0.00002:
+            score += 2                             # 非纯零底噪
+        if '麦克风' in nm or 'mic' in nm:
+            score += 3
+        if 'wasapi' in api or 'mme' in api:
+            score += 2                             # 共享模式稳定
+        if d['sr'] == SR_UP:
+            score += 1
+        if best is None or score > best[0]:
+            best = (score, d['id'], d['name'], rms)
+    if best is None:
+        return None, '没有可打开的输入设备，请检查系统麦克风权限'
+    _, dev_id, name, rms = best
+    cfg = load_cfg()
+    cfg['input_device'] = dev_id
+    try:
+        with open(CFG_PATH, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    tag = '有信号' if rms > 0.0005 else '待对着麦克风说话'
+    return dev_id, '已自动选麦：%s（%s）' % (name[:30], tag)
+
+
 class OpusCodec:
     """上行编码固定 16kHz/FRAME_SAMPLES；下行 libopus 恒定输出 48kHz s16，
     必须经 AudioResampler 归一化到 [-1,1] 浮点并重采样到 down_sr，否则声音是
@@ -413,6 +461,11 @@ class VirtualDevice:
     def start_audio(self):
         self.codec = OpusCodec(self.down_sr)
         in_dev = self.cfg.get('input_device')
+        if in_dev is None:
+            # 脚本自己挑麦克风，无需用户在界面上选设备
+            in_dev, note = auto_pick_mic()
+            self.cfg['input_device'] = in_dev
+            self.hub.push('status', text=note)
         self.in_sr = open_input_sr(in_dev) or SR_UP
         self.in_rs = av.AudioResampler(format='fltp', layout='mono', rate=SR_UP) if self.in_sr != SR_UP else None
         in_bs = int(self.in_sr * FRAME_MS / 1000)
@@ -1026,240 +1079,50 @@ class VirtualDevice:
 
 
 # ---------------- HTML 界面 ----------------
-HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>赛博太白 · 虚拟小智设备（官方云）</title>
+<title>赛博太白</title>
 <style>
 :root{--paper:#F7F6F2;--card:#fff;--ink:#18181B;--muted:#71717A;--line:#E6E5E0;--brand:#2563EB;--oled:#0C1116;--glow:#7CE0C3}
-*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font-family:-apple-system,"Microsoft YaHei UI","PingFang SC",sans-serif;height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
-.app{width:100%;max-width:960px;height:min(680px,94vh);background:var(--card);border:1px solid var(--line);border-radius:20px;box-shadow:0 14px 44px rgba(24,24,27,.08);overflow:hidden;display:flex;flex-direction:column}
-.top{display:flex;align-items:center;justify-content:space-between;padding:15px 22px;border-bottom:1px solid var(--line);background:#FCFBF8}
-.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px}.brand .dot{width:10px;height:10px;border-radius:50%;background:var(--glow);box-shadow:0 0 0 4px rgba(124,224,195,.2)}
-.brand small{font-weight:500;color:var(--muted);font-size:11px;margin-left:4px}
-.pill{font-size:11px;font-weight:600;padding:5px 11px;border-radius:999px;background:#F4F4F5;color:#71717A}.pill.on{background:#EFF4FF;color:var(--brand)}
-.top-right{display:flex;align-items:center;gap:9px}
-.callbtn{border:1px solid #BBDBFF;background:#EFF4FF;color:var(--brand);border-radius:999px;padding:6px 13px;font-size:11px;font-weight:700;cursor:pointer;display:flex;align-items:center;gap:5px;transition:.15s}
-.callbtn:hover{background:#DCE9FF}.callbtn.live{background:#16A34A;border-color:#16A34A;color:#fff}
-.callbtn svg{width:13px;height:13px}
-.body{display:flex;flex:1;min-height:0}
-.left{width:280px;flex-shrink:0;background:linear-gradient(180deg,#FCFBF9,#F3F1EB);border-right:1px solid var(--line);padding:22px 20px;display:flex;flex-direction:column;align-items:center;gap:14px}
-.shell{width:100%;max-width:240px;background:#fff;border:1px solid #E8E6E0;border-radius:24px;padding:18px 16px;box-shadow:0 8px 24px rgba(24,24,27,.05);text-align:center;transition:transform .25s}
+*{box-sizing:border-box}html,body{margin:0;height:100%}
+body{background:var(--paper);color:var(--ink);font-family:-apple-system,"Microsoft YaHei UI","PingFang SC",sans-serif;display:flex;align-items:center;justify-content:center;padding:20px}
+.app{width:100%;max-width:440px;height:min(720px,94vh);background:var(--card);border:1px solid var(--line);border-radius:24px;box-shadow:0 14px 44px rgba(24,24,27,.08);overflow:hidden;display:flex;flex-direction:column}
+.head{display:flex;align-items:center;justify-content:center;gap:8px;padding:14px 18px 6px;font-weight:700;font-size:15px}
+.head .dot{width:9px;height:9px;border-radius:50%;background:#D4D4D8;transition:.2s}
+.head .dot.on{background:#16A34A;box-shadow:0 0 0 4px rgba(22,163,74,.16)}
+.stage{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:10px 22px 0}
+.shell{width:100%;max-width:300px;background:#fff;border:1px solid #E8E6E0;border-radius:26px;padding:20px 18px;box-shadow:0 8px 24px rgba(24,24,27,.05);text-align:center;transition:transform .25s}
 .shell.nod{transform:rotate(-3deg) translateY(2px)}
-.oled{background:var(--oled);border-radius:14px;height:146px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden}
-.oled svg{width:120px;height:92px;filter:drop-shadow(0 0 6px rgba(124,224,195,.45))}
-.oled-label{position:absolute;bottom:9px;left:0;right:0;text-align:center;font:9px Consolas,monospace;letter-spacing:.1em;color:#6EE7C8}
-.mike{width:72px;height:72px;border-radius:50%;border:none;cursor:pointer;margin:14px auto 4px;background:var(--brand);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;box-shadow:0 8px 20px rgba(37,99,235,.28);font-size:11px;font-weight:600;transition:.15s}
-.mike:hover{transform:translateY(-1px)}.mike.rec{background:#EF4444;box-shadow:0 0 0 10px rgba(239,68,68,.14)}.mike:disabled{background:#D4D4D8;cursor:not-allowed;box-shadow:none}
-.mike svg{width:22px;height:22px}
-.status{font-size:11px;color:var(--muted);line-height:1.5;min-height:32px}
-.act{font-size:11px;color:var(--brand);font-weight:600;display:none}
-.micmeter{width:100%;max-width:240px;font-size:10px;color:var(--muted)}
-.micmeter .bar{height:6px;border-radius:99px;background:#EAEAE8;margin:5px 0 4px;overflow:hidden}
-.micmeter .bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#22C55E,#F59E0B,#EF4444);transition:width .08s}
-.micmeter .row{display:flex;justify-content:space-between;align-items:center}
-.micmeter .warn{color:#DC2626;font-weight:600}
-.micmeter select{width:100%;margin-top:6px;font-size:10px;padding:4px 6px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink)}
-.selftest{border:1px solid #D8F3E5;background:#F0FDF6;color:#15803D;border-radius:8px;padding:5px 10px;font-size:11px;font-weight:600;cursor:pointer}
-.selftest:hover{background:#DCFCE7}.selftest:disabled{opacity:.5;cursor:not-allowed}
-.vadbar{font-size:10px;font-weight:600;color:var(--brand);padding:3px 9px;border-radius:999px;background:#EFF4FF;display:none}
-.vadbar.on{display:inline-block;background:#DCFCE7;color:#15803D}
-.hw{margin-top:auto;font-size:10px;color:#A1A1AA;line-height:1.8;text-align:left;width:100%}
-.right{flex:1;min-width:0;display:flex;flex-direction:column}
-.rhead{display:flex;align-items:center;justify-content:space-between;padding:13px 18px;border-bottom:1px solid var(--line);background:#FCFBF8}
-.rhead b{font-size:13px}.rhead button{border:1px solid var(--line);background:#fff;border-radius:9px;padding:6px 11px;font-size:11px;cursor:pointer}
-.paircard{display:none;margin:14px 18px 0;padding:16px 18px;border:1px solid #FCD34D;background:linear-gradient(135deg,#FFFBEB,#FFF7ED);border-radius:14px}
-.paircard.show{display:block}
-.paircard .pt{font-size:13px;font-weight:700;color:#92400E;margin-bottom:4px}
-.paircard .pd{font-size:11px;color:#A16207;line-height:1.6;margin-bottom:10px}
-.paircard .code{display:inline-block;font:700 34px/1.1 Consolas,monospace;letter-spacing:.16em;color:#B45309;background:#fff;border:1px dashed #F59E0B;border-radius:10px;padding:10px 18px;margin:2px 0 10px}
-.paircard .steps{font-size:11px;color:#78350F;line-height:1.85;margin:4px 0 10px}
-.paircard .steps a{color:var(--brand);font-weight:600;text-decoration:none}
-.paircard .pbtns{display:flex;flex-wrap:wrap;gap:7px}
-.paircard .pbtn{border:1px solid #F59E0B;background:#fff;color:#92400E;border-radius:8px;padding:6px 11px;font-size:11px;font-weight:600;cursor:pointer}
-.paircard .pbtn:hover{background:#FEF3C7}
-.paircard .pbtn.solid{background:#D97706;border-color:#D97706;color:#fff}
-.paircard .pbtn.solid:hover{background:#B45309}
-.paircard .pbtn:disabled{opacity:.5;cursor:not-allowed}
-.paired-badge{display:none;font-size:10px;font-weight:600;padding:3px 9px;border-radius:999px;background:#DCFCE7;color:#15803D}
-.paired-badge.show{display:inline-block}
-.chat{flex:1;overflow-y:auto;padding:18px;background:#FDFCF9;display:flex;flex-direction:column;gap:11px}
-.composer{display:flex;gap:8px;padding:10px 14px;border-top:1px solid var(--line);background:#FCFBF8}
-.composer input{flex:1;min-width:0;border:1px solid var(--line);border-radius:9px;padding:9px 12px;font-size:12px;outline:none;background:#fff;color:var(--ink)}
-.composer input:focus{border-color:var(--brand);box-shadow:0 0 0 3px rgba(37,99,235,.10)}
-.composer input:disabled{background:#F4F4F5;cursor:not-allowed}
-.composer button{border:none;background:var(--brand);color:#fff;border-radius:9px;padding:0 16px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
-.composer button:hover{background:#1D4ED8}.composer button:disabled{background:#D4D4D8;cursor:not-allowed}
-.msg{max-width:82%;font-size:13px;line-height:1.6}.msg.me{align-self:flex-end;text-align:right}.msg.bot{align-self:flex-start}
-.bubble{display:inline-block;padding:8px 13px;border-radius:14px;word-break:break-word}
-.msg.me .bubble{background:var(--brand);color:#fff;border-bottom-right-radius:4px}
-.msg.bot .bubble{background:#F1F1F0;color:var(--ink);border-bottom-left-radius:4px}
-.meta{font-size:10px;color:var(--muted);margin-top:3px}
-.sys{align-self:center;font-size:11px;color:var(--muted);background:#F4F4F5;padding:5px 12px;border-radius:999px;text-align:center}
-/* 通话模式覆盖层 */
-.callview{position:absolute;inset:0;background:radial-gradient(120% 80% at 50% 25%,#1B2A3A 0%,#0C1520 55%,#080E16 100%);color:#F4F7FB;display:none;flex-direction:column;z-index:20}
-.callview.show{display:flex}
-.cv-top{display:flex;align-items:center;justify-content:space-between;padding:18px 24px}
-.cv-top b{font-size:14px;font-weight:700;letter-spacing:.02em}
-.cv-timer{font:13px Consolas,monospace;color:#9DB4C8;background:rgba(255,255,255,.07);padding:5px 12px;border-radius:999px}
-.cv-stage{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;position:relative;overflow:hidden}
-.cv-orb{width:172px;height:172px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#2A485E,#122334);border:1px solid rgba(124,224,195,.35);display:flex;align-items:center;justify-content:center;position:relative;box-shadow:0 0 60px rgba(124,224,195,.12);transition:.15s}
-.cv-orb svg{width:110px;height:84px;filter:drop-shadow(0 0 8px rgba(124,224,195,.5))}
-.cv-wave{display:flex;align-items:center;justify-content:center;gap:4px;height:34px}
-.cv-wave i{width:4px;height:6px;border-radius:4px;background:var(--glow);opacity:.85;transition:height .09s ease}
-.cv-who{font-size:20px;font-weight:700}.cv-state{font-size:12px;color:#9DB4C8;min-height:18px}
-.cv-caption{width:min(560px,86%);min-height:76px;max-height:110px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:0 8px;margin-bottom:8px}
-.cv-cap{font-size:13px;line-height:1.55;padding:8px 13px;border-radius:13px;align-self:flex-start;background:rgba(255,255,255,.08);max-width:92%}
-.cv-cap.me{align-self:flex-end;background:rgba(37,99,235,.55)}
-.cv-cap small{display:block;font-size:9px;color:#8FA8BC;margin-bottom:2px}
-.cv-ctrl{display:flex;align-items:center;justify-content:center;gap:20px;padding:0 24px 30px}
-.cbtn{width:58px;height:58px;border-radius:50%;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.1);color:#F4F7FB;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:10px;transition:.15s}
-.cbtn:hover{background:rgba(255,255,255,.18)}.cbtn svg{width:20px;height:20px}
-.cbtn.muted{background:#F59E0B;border-color:#F59E0B;color:#fff}
-.cbtn.hang{width:66px;height:66px;background:#EF4444;border-color:#EF4444;box-shadow:0 8px 24px rgba(239,68,68,.35)}
-.cbtn.hang:hover{background:#DC2626}
-.persona-btn{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;padding:5px 10px;font-size:11px;font-weight:600;cursor:pointer}
-.persona-btn:hover{border-color:var(--brand);color:var(--brand)}
-.overlay{position:fixed;inset:0;background:rgba(12,17,22,.5);display:none;align-items:center;justify-content:center;z-index:60}
-.overlay.show{display:flex}
-.panel{width:min(520px,92vw);background:#fff;border-radius:14px;box-shadow:0 22px 60px rgba(0,0,0,.22);padding:20px 22px;color:var(--ink)}
-.panel h3{margin:0 0 4px;font-size:16px}.panel .sub{font-size:11px;color:var(--muted);margin-bottom:14px;line-height:1.5}
-.panel label{display:block;font-size:11px;font-weight:600;margin:10px 0 5px;color:var(--ink)}
-.panel input,.panel textarea,.panel select{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;font-family:inherit;color:var(--ink);background:#fff;outline:none}
-.panel input:focus,.panel textarea:focus,.panel select:focus{border-color:var(--brand);box-shadow:0 0 0 3px rgba(37,99,235,.1)}
-.panel textarea{height:110px;resize:vertical;line-height:1.55}
-.presets{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px}
-.preset{border:1px solid var(--line);background:#FAFAF9;border-radius:20px;padding:4px 10px;font-size:11px;cursor:pointer;color:var(--ink)}
-.preset:hover,.preset.on{border-color:var(--brand);background:#EFF6FF;color:var(--brand)}
-.pbtns{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
-.pbtn{border:none;border-radius:8px;padding:8px 14px;font-size:12px;font-weight:600;cursor:pointer}
-.pbtn.primary{background:var(--brand);color:#fff}.pbtn.primary:hover{background:#1D4ED8}
-.pbtn.apply{background:#15803D;color:#fff}.pbtn.apply:hover{background:#166534}
-.pbtn.ghost{background:#F4F4F5;color:var(--ink)}.pbtn.ghost:hover{background:#E4E4E7}
-.pbtn:disabled{opacity:.5;cursor:not-allowed}
-.pnote{font-size:10px;color:var(--muted);margin-top:12px;line-height:1.6;background:#F8FAFC;border-radius:8px;padding:8px 10px}
-.pnote a{color:var(--brand);text-decoration:none}
+.oled{background:var(--oled);border-radius:16px;height:170px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;box-shadow:inset 0 0 40px rgba(124,224,195,.08)}
+.oled svg{width:140px;height:108px;filter:drop-shadow(0 0 7px rgba(124,224,195,.45))}
+.oled-label{position:absolute;bottom:10px;left:0;right:0;text-align:center;font:9px Consolas,monospace;letter-spacing:.12em;color:#6EE7C8}
+.mike{width:86px;height:86px;border-radius:50%;border:none;cursor:pointer;margin:18px auto 6px;background:var(--brand);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;box-shadow:0 10px 26px rgba(37,99,235,.3);font-size:12px;font-weight:700;transition:.18s}
+.mike:hover{transform:translateY(-2px)}.mike.rec{background:#EF4444;box-shadow:0 0 0 12px rgba(239,68,68,.14),0 10px 26px rgba(239,68,68,.3)}
+.mike:disabled{background:#D4D4D8;cursor:not-allowed;box-shadow:none}
+.mike svg{width:24px;height:24px}
+.status{font-size:12px;color:var(--muted);line-height:1.5;min-height:36px;padding:0 8px}
+.paircode{display:none;font:700 30px/1.1 Consolas,monospace;letter-spacing:.16em;color:#B45309;background:#FFFBEB;border:1px dashed #F59E0B;border-radius:10px;padding:9px 16px;margin:0 auto}
+.paircode.show{display:inline-block}
+.pairhint{display:none;font-size:11px;color:#92400E;line-height:1.6;margin-top:8px}
+.pairhint.show{display:block}
+.subs{flex:1;min-height:0;overflow-y:auto;padding:14px 18px;background:#FDFCF9;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:9px}
+.sub{max-width:88%;font-size:13px;line-height:1.55;padding:8px 13px;border-radius:14px;word-break:break-word}
+.sub.me{align-self:flex-end;background:var(--brand);color:#fff;border-bottom-right-radius:4px}
+.sub.bot{align-self:flex-start;background:#F1F1F0;color:var(--ink);border-bottom-left-radius:4px}
+.sub.sys{align-self:center;background:#F4F4F5;color:var(--muted);font-size:11px;padding:5px 12px;border-radius:999px;text-align:center}
 </style></head><body>
-<div class="app">
- <div class="top"><div class="brand"><span class="dot"></span><span id="brandNick">赛博太白</span> <small>虚拟小智设备 · 官方 xiaozhi.me 云 · 零本地识别模型</small></div>
-  <div class="top-right">
-   <span class="pill" id="bridgePill" title="给同学发消息桥接状态">💬 发消息：检测中</span>
-   <button class="persona-btn" id="bridgeBtn">💬 给同学发消息</button>
-   <button class="persona-btn" id="apiBtn">⌘ API 路由</button>
-   <button class="persona-btn" id="personaBtn">⚙ 人物设定</button>
-   <button class="callbtn" id="callBtn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg><span id="callBtnText">通话模式</span></button>
-   <span class="pill" id="conn">○ 重连中…</span>
-  </div></div>
- <div class="body">
-  <div class="left">
-   <div class="shell" id="shell"><div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
-    <button class="mike" id="mike" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg><span id="mikeText">等待连接</span></button>
-    <div class="status" id="status">正在连接官方云…</div><div class="act" id="act"></div>
-    <div class="micmeter"><div class="row"><span>麦克风输入电平</span><span id="micLv">—</span></div>
-     <div class="bar"><i id="micBar"></i></div>
-     <div class="row"><span id="micHint">说话时条应跳动</span></div>
-     <select id="micDev" title="切换输入设备"></select>
-    </div>
-   </div>
-   <div class="hw">主控：ESP32-S3（模拟）<br>麦克风：本机声卡（可选设备）<br>喇叭：MAX98357A（本机声卡）<br>语音算力：官方云（免费）</div>
+<div class="app" id="app">
+ <div class="head"><span class="dot" id="dot"></span><span id="brandNick">赛博太白</span></div>
+ <div class="stage">
+  <div class="shell" id="shell">
+   <div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
+   <button class="mike" id="mike" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg><span id="mikeText">连接中…</span></button>
+   <div class="status" id="status">正在连接…</div>
   </div>
-  <div class="right">
-   <div class="rhead"><b>实时转写与聊天</b><div style="display:flex;align-items:center;gap:8px"><span class="paired-badge" id="pairedBadge">✓ 已绑定</span><span class="vadbar" id="vadBar">● 聆听中</span><button class="selftest" id="selftestBtn">语音自测</button><button id="reconnect">重连</button></div></div>
-   <div class="paircard" id="pairCard">
-    <div class="pt">🔗 设备待配对 · 请在 xiaozhi.me 输入下方配对码</div>
-    <div class="pd">这是一台全新的虚拟小智设备，还没有绑定账号。用自己的账号完成配对后，即可使用你自己的智能体、人设与记忆。</div>
-    <div class="code" id="pairCode">------</div>
-    <div class="steps">
-     1. 打开 <a href="https://xiaozhi.me/console/agents" target="_blank" rel="noopener">xiaozhi.me 控制台</a> 注册 / 登录<br>
-     2. 进入「智能体」→ 点「+ 添加设备」<br>
-     3. 输入上方 6 位配对码，确定即可自动连上
-    </div>
-    <div class="pbtns">
-     <button class="pbtn solid" id="pairOpen">打开 xiaozhi.me 控制台</button>
-     <button class="pbtn" id="pairCopy">复制配对码</button>
-     <button class="pbtn" id="pairCheck">我已输入，检查绑定</button>
-     <button class="pbtn" id="pairReset">换一台新设备</button>
-    </div>
-   </div>
-   <div class="chat" id="chat"></div>
-   <div class="composer"><input id="txtIn" placeholder="打字和赛博太白聊天（回车发送，支持任意长度问题）" maxlength="400" disabled><button id="txtSend" disabled>发送</button></div>
-  </div>
+  <div class="paircode" id="pairCode">------</div>
+  <div class="pairhint" id="pairHint">去 xiaozhi.me 控制台 → 智能体 → 添加设备，输入上方 6 位配对码即可自动连接</div>
  </div>
- <div class="callview" id="callView">
-  <div class="cv-top"><b>赛博太白 · 语音通话</b><span class="cv-timer" id="cvTimer">00:00</span></div>
-  <div class="cv-stage">
-   <div class="cv-orb" id="cvOrb"><svg id="cvFace" viewBox="0 0 120 92"></svg></div>
-   <div class="cv-wave" id="cvWave"></div>
-   <div class="cv-who">赛博太白</div>
-   <div class="cv-state" id="cvState">正在呼叫…</div>
-   <div class="cv-caption" id="cvCaption"></div>
-  </div>
-  <div class="cv-ctrl">
-   <button class="cbtn" id="muteBtn" title="静音"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M23 9l-6 6M17 9l6 6"/></svg><span id="muteTxt">静音</span></button>
-   <button class="cbtn hang" id="hangBtn" title="挂断"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.8 12.8 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L10.68 10.68"/></svg><span>挂断</span></button>
-   <button class="cbtn" id="backBtn" title="返回设备面板"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg><span>返回</span></button>
-  </div>
- </div>
- <div class="overlay" id="personaOverlay">
-  <div class="panel">
-   <h3>人物设定</h3>
-   <div class="sub">自定义 AI 角色的名字、性格与说话方式。保存后点「应用到当前对话」立即在本次会话生效；若要永久生效，请把角色介绍粘贴到 xiaozhi.me 控制台。</div>
-   <label>快速模板</label>
-   <div class="presets" id="presetList"></div>
-   <label>助手昵称</label>
-   <input id="pNick" maxlength="24" placeholder="例如：赛博太白">
-   <label>角色介绍 / 人设提示词</label>
-   <textarea id="pPrompt" maxlength="1200" placeholder="描述这个角色是谁、性格怎样、如何说话…"></textarea>
-   <label>文字聊天合成音色</label>
-   <select id="pVoice"></select>
-   <div class="pbtns">
-    <button class="pbtn primary" id="pSave">保存设定</button>
-    <button class="pbtn apply" id="pApply" disabled>应用到当前对话</button>
-    <button class="pbtn ghost" id="pCopy">复制人设提示词</button>
-    <button class="pbtn ghost" id="pClose">关闭</button>
-   </div>
-   <div class="pnote">永久生效（含语音对话）：登录 <a href="https://xiaozhi.me/console/agents" target="_blank" rel="noopener">xiaozhi.me 控制台 → 智能体 → 配置角色</a>，把「角色介绍」替换为上面的人设提示词并保存，重新连接设备即可。当前会话内也可直接点「应用到当前对话」即时体验。</div>
-  </div>
- </div>
- <div class="overlay" id="apiOverlay">
-  <div class="panel">
-   <h3>OpenAI 兼容 API · 本地路由</h3>
-   <div class="sub">标准 <b>/v1/chat/completions</b>（支持流式）与 <b>/v1/models</b>，可被 Cursor、LobeChat、各类 Agent 用 OpenAI SDK 直接接入。已通过公网隧道暴露，务必保管好 API Key。</div>
-   <label>公网地址 / 本地地址</label>
-   <input id="aUrl" readonly>
-   <label>API Key（Bearer）</label>
-   <div style="display:flex;gap:6px"><input id="aKey" readonly><button class="pbtn ghost" id="aCopyKey" style="white-space:nowrap">复制</button><button class="pbtn ghost" id="aRegen" style="white-space:nowrap">重置</button></div>
-   <label>上游 OpenAI 兼容端点（可选，留空则走本机官方云设备链路）</label>
-   <input id="aBase" placeholder="https://api.deepseek.com/v1 或 https://api.openai.com/v1">
-   <label>上游 API Key</label>
-   <input id="aUpKey" placeholder="sk-...">
-   <label>上游模型名</label>
-   <input id="aModel" placeholder="gpt-4o-mini / deepseek-chat">
-   <div class="pbtns">
-    <button class="pbtn primary" id="aSave">保存配置</button>
-    <button class="pbtn ghost" id="aCopyCurl">复制调用示例</button>
-    <button class="pbtn ghost" id="aClose">关闭</button>
-   </div>
-   <div class="pnote" id="aNote">鉴权：请求头加 <b>Authorization: Bearer &lt;API Key&gt;</b>。填了上游则用上游模型（快、支持流式并自动注入人物设定）；留空则由本机虚拟设备经官方 xiaozhi.me 云回答（较慢、需先配对）。公网隧道为临时地址，重启服务后会变化。</div>
-  </div>
- </div>
- <div class="overlay" id="bridgeOverlay">
-  <div class="panel">
-   <h3>💬 给同学发消息</h3>
-   <div class="sub">绑定你的 Chat 账号后，<b>打字直接发给同学（无需麦克风，最稳）</b>，或对着小智设备说「给同学发条消息说…」，由官方云调用发消息工具送达同学手机。默认目标就是同学的私聊会话。</div>
-   <label>Chat 设备凭据（device_token）</label>
-   <div style="display:flex;gap:6px"><input id="bTok" type="password" placeholder="从 Chat 网页版 / App → 账号与设置 → 桌面机器人接入 → 生成新设备凭据"><button class="pbtn ghost" id="bSave" style="white-space:nowrap">保存并检测</button></div>
-   <div class="pnote" id="bStatus" style="margin-top:8px">检测中…</div>
-   <label>发给谁</label>
-   <select id="bConv"></select>
-   <label>消息内容（≤200 字）</label>
-   <textarea id="bText" maxlength="200" placeholder="例如：我到家啦，晚点聊～"></textarea>
-   <div class="pbtns">
-    <button class="pbtn primary" id="bSend">发给同学</button>
-    <button class="pbtn ghost" id="bClose">关闭</button>
-   </div>
-   <div class="pnote">提示：默认选中「同学（私聊）」，消息直接进你和同学的聊天，同学手机上的 Chat 会立刻收到。也可对设备/通话说「给同学发消息说 XXX」，走同一条桥接。</div>
-  </div>
- </div>
+ <div class="subs" id="subs"></div>
 </div>
 <script>
 const FACES={
@@ -1267,255 +1130,39 @@ const FACES={
  listen:'<circle cx="34" cy="36" r="8" fill="#7CE0C3"/><circle cx="86" cy="36" r="8" fill="#7CE0C3"/><ellipse cx="60" cy="66" rx="9" ry="12" fill="#7CE0C3"/>',
  think:'<circle cx="34" cy="34" r="7" fill="#7CE0C3"/><circle cx="86" cy="34" r="7" fill="#7CE0C3"/><path d="M48 64 Q60 58 72 64" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><circle cx="42" cy="14" r="3" fill="#7CE0C3"/><circle cx="56" cy="9" r="3" fill="#7CE0C3"/>',
  talk:'<path d="M24 36 Q34 24 44 36" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M76 36 Q86 24 96 36" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><ellipse cx="60" cy="64" rx="13" ry="11" fill="#7CE0C3"/>',
- happy:'<path d="M24 38 Q34 26 44 38" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M76 38 Q86 26 96 38" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M42 58 Q60 80 78 58" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/>'
+ happy:'<path d="M24 38 Q34 26 44 38" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M76 38 Q86 26 96 36" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M42 58 Q60 80 78 58" stroke="#7CE0C3" stroke-width="4" fill="none" stroke-linecap="round"/>'
 };
-const LABEL={idle:'IDLE · 待机中',listen:'LISTENING · 聆听中',think:'THINKING · 官方云识别',talk:'SPEAKING · 朗读中',happy:'HAPPY · 完成'};
-let seq=0,rec=false,inCall=false,muted=false,callStart=0,callTick=null,curFace='idle',lvMic=0,lvSpk=0;
+const LABEL={idle:'IDLE · 待机中',listen:'LISTENING · 聆听中',think:'THINKING · 思考中',talk:'SPEAKING · 说话中',happy:'HAPPY · 完成'};
+let seq=0,rec=false,connected=false;
 const $=id=>document.getElementById(id);
-const WAVE_N=18;
-for(let i=0;i<WAVE_N;i++){$('cvWave').appendChild(document.createElement('i'))}
-const bars=[...$('cvWave').children];
-function face(k){curFace=k;$('face').innerHTML=FACES[k]||FACES.idle;$('cvFace').innerHTML=FACES[k]||FACES.idle;$('oledLabel').textContent=LABEL[k]||k.toUpperCase()}
-function sys(t){const d=document.createElement('div');d.className='sys';d.textContent=t;$('chat').appendChild(d);scroll()}
-function msg(who,text){const d=document.createElement('div');d.className='msg '+(String(who).startsWith('我')?'me':'bot');d.innerHTML='<div class="bubble"></div><div class="meta">'+who+'</div>';d.querySelector('.bubble').textContent=text;$('chat').appendChild(d);scroll()}
-function cap(who,text){const d=document.createElement('div');d.className='cv-cap '+(String(who).startsWith('我')?'me':'');d.innerHTML='<small></small><span></span>';d.querySelector('small').textContent=who;d.querySelector('span').textContent=text;$('cvCaption').appendChild(d);$('cvCaption').scrollTop=$('cvCaption').scrollHeight;while($('cvCaption').children.length>30)$('cvCaption').removeChild($('cvCaption').firstChild)}
-function scroll(){$('chat').scrollTop=$('chat').scrollHeight}
+function face(k){$('face').innerHTML=FACES[k]||FACES.idle;$('oledLabel').textContent=LABEL[k]||(k||'').toUpperCase();if(k==='happy'||k==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}}
+function sub(cls,t){const d=document.createElement('div');d.className='sub '+cls;d.textContent=t;$('subs').appendChild(d);$('subs').scrollTop=$('subs').scrollHeight;while($('subs').children.length>40)$('subs').removeChild($('subs').firstChild)}
 async function post(p,b){return fetch(p,b===undefined?{}:b===1?{method:'POST'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>r.json())}
-function setLevel(v){
- const n=Math.max(2,Math.round(v*WAVE_N)), t=Date.now();
- bars.forEach((b,i)=>{b.style.height=(i<n?(6+Math.round(v*26*(0.7+0.3*Math.sin(t/120+i)))):6)+'px';b.style.opacity=i<n?'.95':'.28'});
- $('cvOrb').style.transform='scale('+(1+Math.min(.06,v*.09))+')';
- $('cvOrb').style.boxShadow='0 0 '+(20+Math.round(v*70))+'px rgba(124,224,195,'+(0.12+v*.28).toFixed(2)+')';
+function syncBtn(){
+ $('mike').disabled=!connected;
+ $('mike').classList.toggle('rec',rec);
+ $('mikeText').textContent=!connected?'连接中…':(rec?'停止语音':'开始语音');
+ $('dot').classList.toggle('on',connected);
 }
-function tickTimer(){const s=Math.floor((Date.now()-callStart)/1000);$('cvTimer').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
-function startCall(){
- if(inCall||$('callBtn').disabled)return;
- inCall=true;muted=false;
- $('callView').classList.add('show');$('callBtn').classList.add('live');$('callBtnText').textContent='通话中';
- $('cvState').textContent='正在呼叫…';$('cvCaption').innerHTML='';$('muteBtn').classList.remove('muted');$('muteTxt').textContent='静音';
- cap('系统','已接通，像打电话一样直接说话即可；我说的时候你也可以随时插话打断');
- callStart=Date.now();tickTimer();callTick=setInterval(tickTimer,1000);
- post('/call/start',1);
- setTimeout(()=>{if(inCall)$('cvState').textContent=curFace==='talk'?'赛博太白正在说话':'通话中 · 随时开口'},900);
-}
-function endCall(){
- if(!inCall)return;
- inCall=false;
- post('/call/end',1);
- clearInterval(callTick);
- $('callView').classList.remove('show');$('callBtn').classList.remove('live');$('callBtnText').textContent='通话模式';
- setLevel(0);
-}
+$('mike').onclick=async()=>{if(!connected)return;rec=!rec;syncBtn();await post(rec?'/call/start':'/call/end',1)};
 async function poll(){
  try{
   const ev=await post('/events?since='+seq);
   for(const e of ev.events||[]){seq=e.seq;
    if(e.kind==='status')$('status').textContent=e.text;
-   else if(e.kind==='face'){
-    face(e.face);
-    if(inCall){const S={think:'让我想想…',talk:'正在回应你 · 可随时插话',listen:'在听你说…',happy:'好了，随时继续聊',idle:'通话中 · 随时开口'};
-     if(S[e.face])$('cvState').textContent=S[e.face]}
-    if(e.face==='happy'||e.face==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}
+   else if(e.kind==='face')face(e.face);
+   else if(e.kind==='chat')sub(String(e.who).startsWith('我')?'me':'bot',e.who+'：'+e.text);
+   else if(e.kind==='call'){rec=!!e.on;syncBtn()}
+   else if(e.kind==='conn'){connected=!!e.ok;if(!connected)rec=false;syncBtn()}
+   else if(e.kind==='activation'){
+    if(e.paired||!e.code){$('pairCode').classList.remove('show');$('pairHint').classList.remove('show')}
+    else{$('pairCode').textContent=e.code;$('pairCode').classList.add('show');$('pairHint').classList.add('show')}
    }
-   else if(e.kind==='chat'){msg(e.who,e.text);if(inCall)cap(e.who,e.text)}
-   else if(e.kind==='level'){
-    if(e.who==='mic'){
-     lvMic=e.v;
-     $('micBar').style.width=Math.min(100,Math.round(lvMic*100))+'%';
-     $('micLv').textContent=lvMic>0.004?'● 有输入':'○ 静音';
-     $('micLv').style.color=lvMic>0.004?'#15803D':'#DC2626';
-    } else lvSpk=e.v;
-    if(inCall)setLevel(Math.max(lvMic,lvSpk));
-   }
-   else if(e.kind==='vad'){$('vadBar').classList.toggle('on',!!e.on);$('vadBar').textContent=e.on?'● 正在聆听…':'○ 转写中…'}
-   else if(e.kind==='transcript'){$('vadBar').classList.remove('on')}
-   else if(e.kind==='call'){if(!e.on&&inCall)endCall()}
-   else if(e.kind==='mute'){muted=e.on;$('muteBtn').classList.toggle('muted',muted);$('muteTxt').textContent=muted?'已静音':'静音'}
-   else if(e.kind==='conn'){
-    const c=$('conn');c.textContent=e.ok?'● 官方云已连接':'○ 重连中…';c.className='pill'+(e.ok?' on':'');
-    $('mike').disabled=!e.ok;$('callBtn').disabled=!e.ok;
-    $('txtIn').disabled=!e.ok;$('txtSend').disabled=!e.ok;
-    if(e.ok){
-     rec=!!e.stream;$('mike').classList.toggle('rec',rec);
-     $('mikeText').textContent=rec?'关闭语音':'开启语音';
-     if(inCall)$('cvState').textContent='通话中 · 随时开口';
-    }else{$('mikeText').textContent='等待连接';$('mike').classList.remove('rec');$('vadBar').classList.remove('on');if(inCall)$('cvState').textContent='信号重连中…'}
-   }
-   else if(e.kind==='activation'){showPair(e.code,!!e.paired);if(e.paired)sys('设备已绑定成功 · 现在连上的是你自己的 xiaozhi.me 智能体')}
-   else if(e.kind==='persona'){persona={nick:e.nick,prompt:e.prompt,voice:e.voice};applyNick(e.nick);renderPersona();$('pApply').disabled=false}
-   else if(e.kind==='bridge'){bridge=e;renderBridge()}
+   else if(e.kind==='persona')$('brandNick').textContent=e.nick||'赛博太白';
   }
  }catch(e){}
  setTimeout(poll,200);
 }
-$('mike').onclick=async()=>{if(rec){rec=false;$('mike').classList.remove('rec');$('mikeText').textContent='开启语音';await post('/stream/off',1)}else{rec=true;$('mike').classList.add('rec');$('mikeText').textContent='关闭语音';await post('/stream/on',1)}};
-$('callBtn').onclick=startCall;
-$('hangBtn').onclick=endCall;
-$('backBtn').onclick=endCall;
-$('muteBtn').onclick=()=>post('/call/mute/'+(muted?'off':'on'),1);
- $('reconnect').onclick=()=>post('/reconnect',1);
-async function sendText(){
- const el=$('txtIn'), t=el.value.trim();
- if(!t||$('txtSend').disabled)return;
- el.value='';$('txtSend').disabled=true;
- await post('/text?text='+encodeURIComponent(t),1);
- setTimeout(()=>{$('txtSend').disabled=false;if(!$('txtIn').disabled)$('txtIn').focus()},600);
-}
-$('txtSend').onclick=sendText;
-$('txtIn').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();sendText()}};
-function showPair(code,paired){
- const card=$('pairCard'),badge=$('pairedBadge');
- if(paired||!code){card.classList.remove('show');if(paired)badge.classList.add('show');return}
- badge.classList.remove('show');$('pairCode').textContent=code;card.classList.add('show');
-}
-$('pairOpen').onclick=()=>window.open('https://xiaozhi.me/console/agents','_blank');
-$('pairCopy').onclick=async()=>{try{await navigator.clipboard.writeText($('pairCode').textContent);sys('配对码已复制，去 xiaozhi.me 控制台「添加设备」粘贴')}catch(e){sys('请手动选中配对码复制')}};
-$('pairCheck').onclick=async()=>{await post('/pair/check',1);sys('正在检查绑定状态…')};
-$('pairReset').onclick=async()=>{await post('/pair/reset',1);sys('已换一台全新设备，正在获取新配对码…')};
-let persona={},presets={},voices=[];
-function applyNick(nick){$('brandNick').textContent=nick||'赛博太白';document.querySelector('.cv-who').textContent=nick||'赛博太白';document.querySelector('.cv-top b').textContent=(nick||'赛博太白')+' · 语音通话'}
-function renderPersona(){
- $('pNick').value=persona.nick||'';$('pPrompt').value=persona.prompt||'';$('pVoice').value=persona.voice||'zh-CN-XiaoxiaoNeural';
- [...$('presetList').children].forEach(b=>b.classList.toggle('on',b.dataset.name===persona.preset));
-}
-async function loadPersona(){
- try{
-  const r=await fetch('/persona').then(x=>x.json());
-  persona=r.persona||{};presets=r.presets||{};voices=r.voices||[];
-  applyNick(persona.nick);
-  $('presetList').innerHTML='';
-  Object.keys(presets).forEach(name=>{
-   const b=document.createElement('button');b.className='preset';b.textContent=name;b.dataset.name=name;
-   b.onclick=()=>{const p=presets[name];$('pNick').value=p.nick;$('pPrompt').value=p.prompt;$('pVoice').value=p.voice;persona.preset=name;renderPersona()};
-   $('presetList').appendChild(b);
-  });
-  $('pVoice').innerHTML='';
-  voices.forEach(([v,label])=>{const o=document.createElement('option');o.value=v;o.textContent=label;$('pVoice').appendChild(o)});
-  renderPersona();
- }catch(e){}
-}
-$('personaBtn').onclick=()=>{$('personaOverlay').classList.add('show');loadPersona()};
-$('pClose').onclick=()=>$('personaOverlay').classList.remove('show');
-$('personaOverlay').onclick=e=>{if(e.target===$('personaOverlay'))$('personaOverlay').classList.remove('show')};
-$('pSave').onclick=async()=>{
- persona.nick=$('pNick').value.trim();persona.prompt=$('pPrompt').value.trim();persona.voice=$('pVoice').value;
- const r=await post('/persona',persona);
- persona=r.persona||persona;applyNick(persona.nick);
- $('pApply').disabled=false;
- sys('人物设定已保存：'+persona.nick+'（点「应用到当前对话」立即生效）');
-};
-$('pApply').onclick=async()=>{
- $('pApply').disabled=true;
- await post('/persona/apply',1);
- sys('已把角色设定注入当前对话，下一句起按新设定回答…');
- setTimeout(()=>$('pApply').disabled=false,3000);
-};
-$('pCopy').onclick=async()=>{
- const t=$('pPrompt').value.trim();
- try{await navigator.clipboard.writeText(t);sys('人设提示词已复制，可粘贴到 xiaozhi.me 控制台「角色介绍」')}
- catch(e){sys('请手动选中文本框内容复制')}
-};
-loadPersona();
-let apiCfg={};
-async function loadApiCfg(){
- try{
-  apiCfg=await fetch('/api/config').then(x=>x.json());
-  $('aKey').value=apiCfg.api_key||'';
-  $('aBase').value=apiCfg.openai_base_url||'';
-  $('aUpKey').value=apiCfg.openai_api_key||'';
-  $('aModel').value=apiCfg.openai_model||'gpt-4o-mini';
-  const base=(apiCfg.public_url||location.origin).replace(/\/$/,'');
-  $('aUrl').value=base+'/v1/chat/completions';
- }catch(e){}
-}
-$('apiBtn').onclick=()=>{$('apiOverlay').classList.add('show');loadApiCfg()};
-$('aClose').onclick=()=>$('apiOverlay').classList.remove('show');
-$('apiOverlay').onclick=e=>{if(e.target===$('apiOverlay'))$('apiOverlay').classList.remove('show')};
-$('aCopyKey').onclick=async()=>{try{await navigator.clipboard.writeText($('aKey').value);sys('API Key 已复制')}catch(e){}};
-$('aRegen').onclick=async()=>{const r=await post('/api/config',{regen_key:1});$('aKey').value=r.api_key;sys('API Key 已重置')};
-$('aSave').onclick=async()=>{
- await post('/api/config',{openai_base_url:$('aBase').value.trim(),openai_api_key:$('aUpKey').value.trim(),openai_model:$('aModel').value.trim()});
- sys('API 路由配置已保存');
-};
-$('aCopyCurl').onclick=async()=>{
- const url=$('aUrl').value,key=$('aKey').value;
- const cur='curl '+url+' \\\n  -H "Authorization: Bearer '+key+'" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"gpt-4o-mini","messages":[{"role":"user","content":"你好"}]}\'';
- try{await navigator.clipboard.writeText(cur);sys('curl 调用示例已复制')}catch(e){}
-};
-let bridge={token_set:false,ok:false,conversations:[]};
-function renderBridge(){
- const pill=$('bridgePill');
- if(bridge.ok){pill.textContent='💬 发消息：已就绪 ('+(bridge.conversations||[]).length+' 会话)';pill.className='pill on'}
- else{pill.textContent='💬 发消息：未配置';pill.className='pill'}
- const sel=$('bConv'),prev=sel.value;sel.innerHTML='';
- const list=bridge.conversations||[];
- // 同学私聊（direct）排最前并设为默认目标
- const sorted=list.slice().sort((a,b)=>(a.type==='direct'?-1:0)-(b.type==='direct'?-1:0));
- if(!sorted.length){const o=document.createElement('option');o.value='';o.textContent='同学私聊';sel.appendChild(o)}
- for(const c of sorted){
-   const o=document.createElement('option');o.value=c.id||c.name;
-   const label=c.type==='direct'?'同学（私聊）':(c.name||'会话');
-   o.textContent=label+(c.preview?' · '+c.preview.slice(0,18):'');sel.appendChild(o)
- }
- if(prev&&[...sel.options].some(o=>o.value===prev))sel.value=prev;
- else if(sorted.length)sel.value=sorted[0].id||sorted[0].name;
- $('bStatus').innerHTML=bridge.ok
-  ? '✓ 已连接 Chat 账号 <b>'+escapeHtml(bridge.label||'')+'</b> · 未读 '+(bridge.unread||0)+' 条 · 默认发给<b>同学（私聊）</b>，也可对设备说「给同学发消息说…」'
-  : '✗ '+(bridge.error||'未配置 Chat 设备凭据')+'。请在 Chat 网页版 / App → 账号与设置 → 桌面机器人接入 → 生成新设备凭据，粘贴到上方。';
-}
-function escapeHtml(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-async function loadBridge(){
- try{bridge=await fetch('/bridge').then(x=>x.json());renderBridge()}catch(e){}
-}
-$('bridgeBtn').onclick=()=>{$('bridgeOverlay').classList.add('show');loadBridge()};
-$('bClose').onclick=()=>$('bridgeOverlay').classList.remove('show');
-$('bridgeOverlay').onclick=e=>{if(e.target===$('bridgeOverlay'))$('bridgeOverlay').classList.remove('show')};
-$('bSave').onclick=async()=>{
- const tok=$('bTok').value.trim();
- const r=await post('/bridge/config',{device_token:tok});
- bridge=r;renderBridge();
- if(r.ok)sys('Chat 消息桥接已就绪 · 现在可以对设备说「给朋友发消息」或直接选会话发送');
-};
-$('bSend').onclick=async()=>{
- const text=$('bText').value.trim(),conv=$('bConv').value;
- if(!text){sys('请先输入消息内容');return}
- const r=await post('/bridge/send',{conversation:conv,text:text});
- if(r.ok){$('bText').value='';sys('已发消息到「'+(r.conversation||conv||'默认')+'」：'+r.text)}
- else sys('发送失败：'+(r.error||'未知错误'));
- await loadBridge();
-};
-loadBridge();
-$('selftestBtn').onclick=async()=>{
- $('selftestBtn').disabled=true;$('selftestBtn').textContent='自测中…';
- const r=await post('/selftest',1);
- setTimeout(()=>{$('selftestBtn').disabled=false;$('selftestBtn').textContent='语音自测'},4500);
-};
-async function loadMics(){
- try{
-  const r=await fetch('/mic/devices').then(x=>x.json());
-  const sel=$('micDev');sel.innerHTML='';
-  const opt=document.createElement('option');opt.value='';opt.textContent='默认麦克风（系统）';
-  sel.appendChild(opt);
-  for(const d of r.devices||[]){
-   const o=document.createElement('option');o.value=d.id;
-   o.textContent='#'+d.id+' '+d.name.slice(0,32)+' ('+d.sr+'Hz)';
-   sel.appendChild(o);
-  }
-  if(r.current!==null&&r.current!==undefined)sel.value=String(r.current);
-  sel.onchange=async()=>{
-   const p=await post('/mic/select'+(sel.value!==''?'?id='+sel.value:''),1);
-   sys('已切换输入设备：'+(p.probe&&p.probe.signal?'检测到有效信号':'仍无信号，请检查系统麦克风权限'));
-  };
- }catch(e){}
-}
-loadMics();
-sys('首次使用请先配对：在上方「配对码」卡片获取 6 位码，去 xiaozhi.me 控制台 → 智能体 → 添加设备输入即可自动连上');
-sys('本设备不预置任何账号 token，绑定后连上的是你自己的 xiaozhi.me 智能体（人设/记忆都在你的账号里）');
-sys('实时转写：开启语音后直接说话，说完停顿 0.5s 立即上屏转写文字');
-sys('若麦克风电平一直为「静音」，请切换下方输入设备或在 Windows 设置开启麦克风权限');
-sys('也可点右上角「语音自测」：用内置测试语音验证真实转写链路是否正常');
-sys('文字聊天：直接打字回车，本地合成标准语音走官方云 AI 链路，任意长度问题都能回答');
-sys('人物设定：点右上角「⚙ 人物设定」自定义名字、性格与音色，应用到当前对话立即生效');
 poll();
 </script></body></html>'''
 
