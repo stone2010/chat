@@ -11,9 +11,11 @@
 官方云 TTS(OPUS) ◀── 扬声器朗读
 ```
 
-**界面和真实硬件完全一致：只有一个「开始语音」按键，其余全部交给 AI。**
-没有设置面板、没有输入框、没有设备下拉——点一下开始连续语音对话，再点一下停止；
+**界面和真实硬件完全一致：纯语音，只有一个「开始语音」按键，其余全部交给 AI。**
+没有设置面板、没有输入框、没有文字聊天记录区、没有设备下拉——点一下开始连续语音对话，再点一下停止；
 发消息给同学、查未读、读消息、改人设，全部靠说话让 AI 完成。麦克风由脚本自动挑选，连接/断线/配对都由脚本自动处理。
+
+**网页端「Live 聊天」入口**：Chat 网页版（桌面左侧导航「消息 / 联系人 / Live 聊天」、移动端底部 Tab「Live」）提供同名功能入口。打开后网页会连接你电脑上的本地设备服务（默认 `http://127.0.0.1:8767`，可在页面「设置」里改地址与可选 API Key），显示同样的 OLED 表情面板与唯一语音按键；**配对必须由用户自己完成**：未配对时页面会显示 6 位配对码和步骤，用户自行打开 [xiaozhi.me](https://xiaozhi.me/console/agents) →「智能体 → 添加设备」输入配对码，再点「我已配对，重新检测」；未配对前语音按键保持禁用。本地服务已为跨源访问开启 CORS（含 Private Network Access 预检），支持从 GitHub Pages 直接调用本机服务。原生 Android App 内不显示 Live 入口（手机上没有本机设备服务）。
 
 语音算力全在官方云，本机只做 OPUS 编解码与音频采集/播放（走本机声卡，**不经过浏览器，无需网页麦克风权限**）。无需部署 Edge Function。
 
@@ -32,7 +34,7 @@
    ```bash
    python 赛博太白-虚拟设备.py
    ```
-3. 浏览器打开 `http://127.0.0.1:8767/`。若显示 6 位配对码，去 xiaozhi.me 添加设备输入即可自动连接。
+3. 浏览器打开 `http://127.0.0.1:8767/`（纯语音页），或打开 Chat 网页版进入「Live 聊天」入口。若显示 6 位配对码，去 xiaozhi.me 添加设备输入即可自动连接（网页版 Live 聊天里也可查看配对码并点「我已配对，重新检测」）。
    连接成功后点唯一的「开始语音」按钮，即可**连续流式对话**（`listen mode=auto`，云端 VAD 自动断句，无需每次按键；TTS 朗读时自动暂停上行避免回声，读完自动恢复聆听；说话时可随时打断 TTS）。
 
    **给同学发消息（核心用途）**：在 `赛博太白-设备配置.json` 填一次 `device_token`（从 Chat 网页版 / Android App → 账号与设置 → 桌面机器人接入 → 生成新设备凭据），之后对着设备说「给同学发条消息说我到家了」，官方云即调用 `chat_send_message` 把消息送进你和同学的私聊，同学手机上的 Chat 立刻收到。**不填会话名时默认精准发给同学私聊**（会话解析用 ID，规避私聊会话无名称的问题）；说「发到公共大厅」才发群聊。
@@ -46,6 +48,7 @@
    **人物设定（自定义角色）**：永久生效请在 `xiaozhi.me` 控制台 → 智能体 → 配置角色 → 角色介绍里填写（官方云人设只在控制台配置，设备协议不提供下发 system prompt 的消息）。本地配置里也可改 `persona` 字段，通过 `POST /persona/apply` 注入当前会话。
 
    **消息自动播报（默认关闭，语音开/关）**：对着设备说「打开消息自动播报」即开启，之后每 25 秒自主轻量查一次未读（单次 `status` RPC，不经云端、不依赖麦克风）：**没有新消息时完全静默**（不显示、不朗读）；**有新消息时隐去提问、像主动消息一样提示「叮，你有 N 条新消息」并本地朗读**，且同一批未读只提醒一次。说「关闭消息自动播报」即可关闭，状态持久化到配置。开启时标题栏显示「消息播报」小徽标（非按钮，界面仍只有一个语音键）。
+   **已读与撤回**：AI 朗读消息后自动把该会话标记为已读（网页端与语音端共享同一份 `last_read_at`，不会再「读过了还全是未读」）；说「标记已读 / 全部已读」可清零全部未读；说「撤回刚才发的消息 / 撤回上一条」可撤回本人 5 分钟内发出的最后一条消息。助手显示名统一为「AI」。
 
 ## 程序化接口（供脚本 / API 调用，界面无按键）
 
@@ -53,6 +56,7 @@
 
 - **文本/语音口述**：`POST /text?text=<内容>`（≤400 字）——本地 edge_tts 合成语音走真实 OPUS 上行链路进入官方云，同样触发 MCP 工具并朗读回复（官方云 `listen state=detect` 只接受短唤醒词，故长文本走该链路）。
 - **直接发消息**：`POST /bridge/send`（JSON `{"conversation":"","text":"..."}`，`conversation` 留空即发同学私聊，不依赖麦克风）；`GET /bridge` 查会话与状态；`POST /bridge/config` 保存 `device_token`。
+- **标记已读 / 撤回**：`POST /bridge/read`（JSON `{"conversation":""}`，留空即全部会话已读）、`POST /bridge/recall`（JSON `{"conversation":"","message_id":""}`，均留空即撤回本人 5 分钟内最近发出的一条）。
 - **通话/语音**：`POST /call/start`、`POST /call/end`（即唯一按钮的动作）、`POST /stream/on|off`。
 - **人设**：`GET/POST /persona`、`POST /persona/apply`。
 - **消息自动播报**：`GET /broadcast`（查开关状态）、`POST /broadcast/on`、`POST /broadcast/off`、`POST /broadcast/check`（手动触发一次检查，不改变开关）。
@@ -115,7 +119,7 @@ print(client.chat.completions.create(
 - WebSocket：`wss://api.tenclass.net/xiaozhi/v1/`，握手带 `Authorization: Bearer <token>`、`Protocol-Version: 1`、`Device-Id`、`Client-Id`；二进制帧为裸 OPUS（上行 16kHz/20ms，下行通常 24kHz/20ms）。
 - 控制消息：`hello` / `listen` / `stt` / `llm` / `tts` / `mcp`（`payload` 为 JSON-RPC 2.0）。`listen state=detect` + `text` 仅用于唤醒词，长文本会被官方云拒绝；文字聊天改用本地 TTS 合成语音后走真实 OPUS 上行链路。
 - 上行 OPUS 帧固定 16kHz/20ms（320 样本，1 帧 1 包匀速发送）；下行通常为 24kHz/20ms。
-- 设备端 MCP 工具：`chat_send_message`、`chat_get_unread`、`chat_latest_messages`，通过已上线的 `chat_device_bridge` SQL RPC 以绑定用户身份收发，限量短文本（会话 ≤12、消息 ≤8、预览 ≤60 字、发送 ≤200 字）。
+- 设备端 MCP 工具：`chat_send_message`、`chat_get_unread`、`chat_latest_messages`（朗读后自动标记已读）、`chat_mark_read`、`chat_recall_message`，通过已上线的 `chat_device_bridge` SQL RPC 以绑定用户身份收发，限量短文本（会话 ≤12、消息 ≤8、预览 ≤60 字、发送 ≤200 字、撤回窗口 5 分钟）。
 
 ## 已知注意
 

@@ -6,6 +6,8 @@ import { Avatar } from './Avatar';
 import { Icon } from './Icon';
 import { ProfilePane, formatDayLabel, formatListTime, type TabKey, type ThemeMode } from './ChatViews';
 import { ContactsSyncModal } from './CommunityModals';
+import { LiveChat } from './LiveChat';
+import { isNativeAndroid } from '../lib/keepAlive';
 import {
   EMOJI_LIST,
   GroupDetailPanel,
@@ -143,7 +145,7 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
   onJumpToMessage,
   onRemoveMember,
   realtimeOk,
-  appVersion = '1.6.0',
+  appVersion = '1.6.2',
 }) => {
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
@@ -682,13 +684,13 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
           </div>
         </div>
 
-        {/* 导航标签（消息 / 联系人） */}
+        {/* 导航标签（消息 / 联系人 / Live 聊天） */}
         <nav aria-label="主导航" className="flex h-9 shrink-0 items-center gap-5 border-b border-dw-border px-4">
           <button
             onClick={() => onChangeTab('chats')}
             aria-label="消息"
             className={`relative flex h-9 items-center gap-1.5 text-[13px] transition ${
-              sideTab === 'chats' && tab !== 'me' ? 'font-semibold text-md-primary' : 'text-md-secondary hover:text-md-on-surface'
+              tab === 'chats' ? 'font-semibold text-md-primary' : 'text-md-secondary hover:text-md-on-surface'
             }`}
           >
             消息
@@ -697,19 +699,32 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
                 {totalUnread > 99 ? '99+' : totalUnread}
               </span>
             )}
-            {sideTab === 'chats' && tab !== 'me' && <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-brand-500" />}
+            {tab === 'chats' && <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-brand-500" />}
           </button>
           <button
             onClick={() => onChangeTab('contacts')}
             aria-label="联系人"
             className={`relative flex h-9 items-center gap-1.5 text-[13px] transition ${
-              sideTab === 'contacts' && tab !== 'me' ? 'font-semibold text-md-primary' : 'text-md-secondary hover:text-md-on-surface'
+              tab === 'contacts' ? 'font-semibold text-md-primary' : 'text-md-secondary hover:text-md-on-surface'
             }`}
           >
             联系人
             {pendingFriendCount > 0 && <span className="h-2 w-2 rounded-full bg-[#d93025]" />}
-            {sideTab === 'contacts' && tab !== 'me' && <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-brand-500" />}
+            {tab === 'contacts' && <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-brand-500" />}
           </button>
+          {!isNativeAndroid && (
+            <button
+              onClick={() => onChangeTab('live')}
+              aria-label="Live 聊天"
+              data-testid="desktop-live-entry"
+              className={`relative flex h-9 items-center gap-1.5 text-[13px] transition ${
+                tab === 'live' ? 'font-semibold text-md-primary' : 'text-md-secondary hover:text-md-on-surface'
+              }`}
+            >
+              Live 聊天
+              {tab === 'live' && <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-brand-500" />}
+            </button>
+          )}
         </nav>
 
         {/* 会话 / 联系人列表 */}
@@ -822,7 +837,9 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
 
       {/* 右栏：独立聊天区 */}
       <main className="flex min-w-0 flex-1 flex-col bg-md-surface">
-        {tab === 'me' ? (
+        {tab === 'live' ? (
+          <LiveChat desktop />
+        ) : tab === 'me' ? (
           <>
             <div className="flex h-14 shrink-0 items-center gap-3 border-b border-dw-border bg-md-surface px-4 sm:px-6">
               <button onClick={() => onChangeTab('chats')}

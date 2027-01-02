@@ -51,7 +51,7 @@ export const AuthPage: React.FC<Props> = ({ backend, onAuthed, onOpenConfig, onB
     const res = await backend.authSignInWithGithub();
     if (!res.ok) {
       setBusy(false);
-      setMessage(res.message || 'GitHub 登录暂不可用，请确认已在 Supabase 控制台启用 GitHub 登录方式');
+      setMessage(res.message || 'GitHub 登录暂不可用，请确认 OAuth App 已配置');
     }
     // 成功时页面会跳转到 GitHub 授权，无需处理后续
   };

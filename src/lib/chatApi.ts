@@ -49,6 +49,7 @@ export interface ChatBackend {
   authSignIn(email: string, password: string): Promise<AuthResult>;
   authSignUp(email: string, password: string, username: string): Promise<AuthResult>;
   authSignInWithGithub(): Promise<AuthResult>;
+  completeGithubOAuth?(code: string, state: string): Promise<AuthResult>;
   authSignInAnonymous(): Promise<AuthResult>;
   authVerifyEmailOtp(email: string, token: string): Promise<AuthResult>;
   authResendSignupOtp(email: string): Promise<AuthResult>;
@@ -191,16 +192,57 @@ export class SupabaseBackend implements ChatBackend {
     return `${base}?app=1`;
   }
 
+  // 自建 GitHub OAuth 2.0：直接跳 github.com/login/oauth/authorize，不经 Supabase provider
   async authSignInWithGithub(): Promise<AuthResult> {
-    const { error } = await this.client.auth.signInWithOAuth({
-      provider: 'github',
-      options: {
-        redirectTo: this.oauthRedirectUrl(),
-        scopes: 'read:user',
-      },
+    const { data, error } = await this.client.rpc('chat_github_oauth_config');
+    if (error || !data?.ok) {
+      return { ok: false, message: 'GitHub 登录尚未配置，请先在 GitHub 创建 OAuth App 并配置凭据' };
+    }
+    const clientId = String(data.client_id || '');
+    const allow: string[] = Array.isArray(data.redirect_uris) ? data.redirect_uris : [];
+    const redirectUri = allow.includes(this.oauthRedirectUrl())
+      ? this.oauthRedirectUrl()
+      : allow[0] || '';
+    if (!clientId || !redirectUri) {
+      return { ok: false, message: 'GitHub OAuth 配置不完整' };
+    }
+    const state = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    try {
+      sessionStorage.setItem('chat_github_oauth_state', state);
+      sessionStorage.setItem('chat_github_oauth_redirect', redirectUri);
+    } catch { /* ignore */ }
+    const authorize = new URL('https://github.com/login/oauth/authorize');
+    authorize.searchParams.set('client_id', clientId);
+    authorize.searchParams.set('redirect_uri', redirectUri);
+    authorize.searchParams.set('scope', 'read:user user:email');
+    authorize.searchParams.set('state', state);
+    window.location.href = authorize.toString();
+    return { ok: true };
+  }
+
+  // GitHub 回调后：校验 state -> 服务端 code 交换 -> verifyOtp 换取真实会话
+  async completeGithubOAuth(code: string, state: string): Promise<AuthResult> {
+    let savedState = '';
+    let redirectUri = '';
+    try {
+      savedState = sessionStorage.getItem('chat_github_oauth_state') || '';
+      redirectUri = sessionStorage.getItem('chat_github_oauth_redirect') || '';
+      sessionStorage.removeItem('chat_github_oauth_state');
+      sessionStorage.removeItem('chat_github_oauth_redirect');
+    } catch { /* ignore */ }
+    if (!savedState || savedState !== state) {
+      return { ok: false, message: 'GitHub 登录校验失败（state 不匹配），请重试' };
+    }
+    const { data, error } = await this.client.rpc('chat_github_oauth_exchange', {
+      p_code: code, p_redirect_uri: redirectUri,
     });
-    if (error) return { ok: false, message: translateAuthError(error.message) };
-    // 成功时浏览器会跳转至 GitHub 授权页，回调后由 detectSessionInUrl 自动恢复会话
+    if (error || !data?.ok) {
+      return { ok: false, message: data?.error || translateAuthError(error?.message || 'GitHub 登录失败') };
+    }
+    const { error: vErr } = await this.client.auth.verifyOtp({
+      token_hash: String(data.token_hash), type: 'magiclink',
+    });
+    if (vErr) return { ok: false, message: translateAuthError(vErr.message) };
     return { ok: true };
   }
 
@@ -1456,6 +1498,9 @@ export class DemoBackend implements ChatBackend {
     return { ok: true };
   }
   async authSignInWithGithub() {
+    return { ok: true };
+  }
+  async completeGithubOAuth() {
     return { ok: true };
   }
   async authSignInAnonymous() {

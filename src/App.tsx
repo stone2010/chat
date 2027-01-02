@@ -14,6 +14,7 @@ import { SupabaseSetupPage } from './pages/SupabaseSetupPage';
 import { AuthPage } from './pages/AuthPage';
 import { LandingPage } from './components/LandingPage';
 import { DesktopWeb } from './components/DesktopWeb';
+import { LiveChat } from './components/LiveChat';
 import {
   ChatRoomPane,
   ContactsPane,
@@ -54,14 +55,14 @@ function useIsDesktop(breakpoint = 960): boolean {
 type Screen = 'loading' | 'onboarding' | 'setup' | 'auth' | 'main';
 const DRAFT_PREFIX = 'chat_draft_v1:';
 const PENDING_INVITE_KEY = 'chat_pending_invite_uid';
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.6.2';
 
 function shouldShowLandingInitially(): boolean {
   if (typeof window === 'undefined') return false;
   if (isNativeAndroid || isDemoMode()) return false;
   try {
     const url = new URL(window.location.href);
-    if (url.searchParams.get('app') === '1' || url.searchParams.has('invite')) return false;
+    if (url.searchParams.get('app') === '1' || url.searchParams.has('invite') || url.searchParams.has('code')) return false;
     if (url.hash && (url.hash.includes('access_token=') || url.hash.includes('type=recovery') || url.hash.startsWith('#app'))) return false;
   } catch {
     // ignore URL parse issues
@@ -420,12 +421,44 @@ export function App() {
 
     const cfg = getStoredConfig();
     setConfig(cfg);
+    // 自建 GitHub OAuth 回调：?code=...&state=... -> 服务端换 token_hash -> verifyOtp 登录
+    let ghCode = '';
+    let ghState = '';
+    try {
+      const u = new URL(window.location.href);
+      ghCode = u.searchParams.get('code') || '';
+      ghState = u.searchParams.get('state') || '';
+      if (ghCode) {
+        u.searchParams.delete('code');
+        u.searchParams.delete('state');
+        window.history.replaceState(window.history.state, '', u.toString());
+      }
+    } catch { /* ignore */ }
+
     if (isDemoMode() && !cfg) {
       await setupBackendSession(new DemoBackend());
       return;
     }
     if (cfg) {
       const b = new SupabaseBackend(cfg);
+      if (ghCode && ghState) {
+        try {
+          const r = await b.completeGithubOAuth(ghCode, ghState);
+          if (r.ok) {
+            await setupBackendSession(b);
+            applyPendingInviteIfNeeded(b).catch(() => undefined);
+            return;
+          }
+          showToast(r.message || 'GitHub 登录失败');
+        } catch (e) {
+          console.warn('completeGithubOAuth failed', e);
+          showToast('GitHub 登录失败，请重试');
+        }
+        backendRef.current = b;
+        setBackend(b);
+        setScreen('auth');
+        return;
+      }
       try {
         const user = await b.restoreSession();
         if (user) {
@@ -1065,7 +1098,7 @@ export function App() {
 
   // Desktop auto-open lobby / most relevant conversation
   useEffect(() => {
-    if (!desktopLayout || screen !== 'main' || tab === 'me' || activeConvId || conversations.length === 0) return;
+    if (!desktopLayout || screen !== 'main' || tab === 'me' || tab === 'live' || activeConvId || conversations.length === 0) return;
     if (activeConvRef.current) return;
     const target = conversations.find((c) => c.type === 'group') || conversations[0];
     const id = target.id;
@@ -1576,6 +1609,9 @@ export function App() {
                   }
                 }}
               />
+            )}
+            {tab === 'live' && (
+              <LiveChat />
             )}
             {tab === 'me' && (
               <ProfilePane

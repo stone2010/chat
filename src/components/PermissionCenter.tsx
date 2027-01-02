@@ -106,10 +106,22 @@ export const PermissionCenter: React.FC<Props> = ({ sections, onStatusChange, on
             desc="锁屏或切到其他应用时提醒新消息"
             right={
               status?.notificationsEnabled ? (
-                <span className="flex items-center gap-1.5 text-[13px] font-medium text-md-primary">
-                  <Icon name="check_circle" size={17} filled />
-                  已开启
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="flex items-center gap-1.5 text-[13px] font-medium text-md-primary">
+                    <Icon name="check_circle" size={17} filled />
+                    已开启
+                  </span>
+                  <ActionButton
+                    label={busy === 'test' ? '…' : '测试'}
+                    outlined
+                    onClick={async () => {
+                      setBusy('test');
+                      await notifyNewMessage('Chat', '测试通知：消息提醒工作正常');
+                      setBusy(null);
+                      showTip('已发送测试通知，请下拉通知栏查看');
+                    }}
+                  />
+                </div>
               ) : (
                 <ActionButton
                   label={busy === 'notif' ? '…' : '去开启'}

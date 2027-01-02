@@ -8,6 +8,7 @@ import { GithubCard, GitHubMark } from './GithubCard';
 import { ContactsSyncModal, GithubFriendsModal } from './CommunityModals';
 import { RobotSettingsModal } from './RobotSettingsModal';
 import { Icon, type IconName } from './Icon';
+import { isNativeAndroid } from '../lib/keepAlive';
 import {
   EMOJI_LIST,
   MessageBody,
@@ -16,7 +17,7 @@ import {
   profileLabel,
 } from './ChatExtras';
 
-export type TabKey = 'chats' | 'contacts' | 'me';
+export type TabKey = 'chats' | 'contacts' | 'live' | 'me';
 export type ThemeMode = 'light' | 'dark' | 'system';
 
 export function formatListTime(iso?: string): string {
@@ -1618,6 +1619,7 @@ export const ProfilePane: React.FC<ProfilePaneProps> = ({
 const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: IconName }> = [
   { key: 'chats', label: '消息', icon: 'chat_bubble' },
   { key: 'contacts', label: '通讯录', icon: 'group' },
+  { key: 'live', label: 'Live', icon: 'mic' },
   { key: 'me', label: '我的', icon: 'person' },
 ];
 
@@ -1630,10 +1632,12 @@ export function TabBar({
   onChange: (t: TabKey) => void;
   unreadTotal: number;
 }) {
+  // 原生 App 里本机没有虚拟设备服务，隐藏 Live 入口避免误导（网页端保留）
+  const navItems = NAV_ITEMS.filter((item) => item.key !== 'live' || !isNativeAndroid);
   return (
     <div className="shrink-0 border-t border-md-outline-variant bg-md-rail pb-safe">
-      <div className="grid grid-cols-3 px-2 pt-2 pb-1.5">
-        {NAV_ITEMS.map((item) => {
+      <div className={`grid px-2 pt-2 pb-1.5 ${navItems.length === 4 ? 'grid-cols-4' : 'grid-cols-3'}`}>
+        {navItems.map((item) => {
           const active = tab === item.key;
           return (
             <button

@@ -1155,7 +1155,7 @@ $$;
 
 -- 5. 纯 SQL 轻量设备桥（无需 Edge Function，直接 POST /rest/v1/rpc/chat_device_bridge）
 --    鉴权：p_token 明文传入，内部校验 SHA-256 哈希与 active 状态；以绑定用户身份限量读写。
---    动作：status / conversations / messages / send
+--    动作：status / conversations / messages / send / mark_read / recall
 create or replace function public.chat_device_bridge(
   p_token text,
   p_action text default 'status',
@@ -1176,6 +1176,8 @@ declare
   v_limit int;
   v_ids uuid[];
   v_msg_id uuid;
+  v_hint text;
+  v_marked int;
 begin
   if p_token is null or length(trim(p_token)) < 16 then
     return jsonb_build_object('ok', false, 'error', '缺少设备 Token');
@@ -1224,6 +1226,70 @@ begin
     ), '[]'::jsonb));
   end if;
 
+  -- 标记已读：不带 conversation 时标记设备持有人全部会话；带 conversation 时落到下方精确解析
+  if p_action = 'mark_read' then
+    v_hint := nullif(btrim(coalesce(p_args->>'conversation', p_args->>'conversation_id', '')), '');
+    if v_hint is null then
+      update public.chat_conversation_members
+         set last_read_at = greatest(coalesce(last_read_at, '-infinity'::timestamptz), now())
+       where user_id = v_owner and conversation_id = any(v_ids);
+      get diagnostics v_marked = row_count;
+      return jsonb_build_object('ok', true, 'marked', v_marked, 'scope', 'all');
+    end if;
+  end if;
+
+  -- 撤回：仅本人 5 分钟内发出的未撤回消息；可指定 message_id 或 conversation，缺省全会话最近一条
+  if p_action = 'recall' then
+    v_hint := nullif(btrim(coalesce(p_args->>'message_id', '')), '');
+    if v_hint is not null then
+      update public.chat_messages
+         set recalled = true, content = '', attachment_url = null
+       where id::text = v_hint and conversation_id = any(v_ids)
+         and sender_id = v_owner and recalled = false
+         and created_at >= now() - interval '5 minutes'
+      returning id into v_msg_id;
+      if v_msg_id is null then
+        return jsonb_build_object('ok', false, 'error', '找不到可撤回的消息（仅可撤回本人 5 分钟内发出的消息）');
+      end if;
+      return jsonb_build_object('ok', true, 'message_id', v_msg_id, 'recalled', true);
+    end if;
+    v_hint := nullif(btrim(coalesce(p_args->>'conversation', p_args->>'conversation_id', '')), '');
+    if v_hint is not null then
+      select c.id into v_conv_id
+        from public.chat_conversations c
+       where c.id = any(v_ids)
+         and (c.id::text = v_hint or lower(coalesce(c.name, '')) like '%' || lower(v_hint) || '%')
+       order by (c.id::text = v_hint) desc, (lower(coalesce(c.name, '')) = lower(v_hint)) desc
+       limit 1;
+      if v_conv_id is null then
+        return jsonb_build_object('ok', false, 'error', '找不到会话或未加入该会话');
+      end if;
+      update public.chat_messages
+         set recalled = true, content = '', attachment_url = null
+       where id = (
+         select m.id from public.chat_messages m
+          where m.conversation_id = v_conv_id and m.sender_id = v_owner and m.recalled = false
+            and m.created_at >= now() - interval '5 minutes'
+          order by m.created_at desc limit 1
+       )
+      returning id into v_msg_id;
+    else
+      update public.chat_messages
+         set recalled = true, content = '', attachment_url = null
+       where id = (
+         select m.id from public.chat_messages m
+          where m.conversation_id = any(v_ids) and m.sender_id = v_owner and m.recalled = false
+            and m.created_at >= now() - interval '5 minutes'
+          order by m.created_at desc limit 1
+       )
+      returning id into v_msg_id;
+    end if;
+    if v_msg_id is null then
+      return jsonb_build_object('ok', false, 'error', '没有 5 分钟内可撤回的消息');
+    end if;
+    return jsonb_build_object('ok', true, 'message_id', v_msg_id, 'recalled', true);
+  end if;
+
   -- 解析会话目标（名称或 ID，缺省公共大厅）
   v_target := nullif(btrim(coalesce(p_args->>'conversation', p_args->>'conversation_id', '')), '');
   if v_target is null then v_target := '公共大厅'; end if;
@@ -1237,6 +1303,17 @@ begin
     select c.id, coalesce(c.name, '公共大厅') into v_conv_id, v_conv_name
       from public.chat_conversations c
       where c.id = '10000000-0000-0000-0000-000000000001'::uuid and c.id = any(v_ids);
+  end if;
+
+  if p_action = 'mark_read' then
+    if v_conv_id is null then
+      return jsonb_build_object('ok', false, 'error', '找不到会话或未加入该会话');
+    end if;
+    update public.chat_conversation_members
+       set last_read_at = greatest(coalesce(last_read_at, '-infinity'::timestamptz), now())
+     where user_id = v_owner and conversation_id = v_conv_id;
+    get diagnostics v_marked = row_count;
+    return jsonb_build_object('ok', true, 'conversation', v_conv_name, 'marked', v_marked);
   end if;
 
   if p_action = 'messages' then
@@ -1275,14 +1352,6 @@ begin
   return jsonb_build_object('ok', false, 'error', '未知动作: ' || p_action);
 end;
 $$;
-
--- 6. 权限：App 内部 RPC 仅 authenticated；设备桥允许 anon（靠 p_token 鉴权，无 Supabase JWT）
-revoke all on function public.chat_device_create(text) from public, anon;
-revoke all on function public.chat_device_list() from public, anon;
-revoke all on function public.chat_device_revoke(uuid) from public, anon;
-grant execute on function public.chat_device_create(text) to authenticated;
-grant execute on function public.chat_device_list() to authenticated;
-grant execute on function public.chat_device_revoke(uuid) to authenticated;
 
 revoke all on function public.chat_device_bridge(text, text, jsonb) from public;
 grant execute on function public.chat_device_bridge(text, text, jsonb) to anon, authenticated;

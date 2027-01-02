@@ -48,6 +48,12 @@ BROADCAST_OFF_KW = ('关闭消息自动播报', '关掉消息自动播报', '关
                     '消息自动播报关闭', '消息自动播报关掉', '自动播报关闭', '自动播报关掉',
                     '停止消息自动播报', '关闭新消息提醒', '别播报消息', '不要自动播报')
 
+# 语音「撤回消息」「标记已读」指令关键词（本地即时执行，不依赖云端理解）
+RECALL_KW = ('撤回刚才发的消息', '撤回上一条消息', '撤回刚才那条', '撤回刚发的',
+             '撤回刚才的消息', '撤回最后一条', '把刚才发的消息撤回', '撤回消息', '撤回一下')
+MARKREAD_KW = ('标记已读', '标为已读', '都标为已读', '全部标为已读', '全部已读',
+               '设为已读', '消息已读', '已读所有消息', '清除未读')
+
 TOOLS = [
     {
         'name': 'chat_send_message',
@@ -68,12 +74,33 @@ TOOLS = [
     },
     {
         'name': 'chat_latest_messages',
-        'description': '读取聊天里最近几条消息并朗读给用户。当用户问"读一下消息""最近聊了什么""有什么新消息"时调用。',
+        'description': '读取聊天里最近几条消息并朗读给用户，同时把该会话标记为已读。当用户问"读一下消息""最近聊了什么""有什么新消息"时调用。',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'conversation': {'type': 'string', 'description': '会话名，默认公共大厅'},
+                'conversation': {'type': 'string', 'description': '会话名，默认同学私聊'},
                 'limit': {'type': 'integer', 'description': '最多几条，默认 5'}
+            }
+        }
+    },
+    {
+        'name': 'chat_mark_read',
+        'description': '把聊天消息标记为已读，清除未读。当用户说"标记已读""都读过了""清除未读"时调用；不填 conversation 表示全部会话已读。',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'conversation': {'type': 'string', 'description': '会话名或 ID；不填表示全部会话已读'}
+            }
+        }
+    },
+    {
+        'name': 'chat_recall_message',
+        'description': '撤回刚才发出的一条消息（仅限本人 5 分钟内发出的）。当用户说"撤回刚才发的消息""撤回上一条"时调用。',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'conversation': {'type': 'string', 'description': '会话名或 ID；不填表示撤回最近发出的一条'},
+                'message_id': {'type': 'string', 'description': '指定要撤回的消息 ID；一般不填，默认撤回最近一条'}
             }
         }
     }
@@ -81,15 +108,17 @@ TOOLS = [
 
 
 DEFAULT_PERSONA = {
-    'nick': '赛博太白',
-    'prompt': '你是赛博太白，一个活泼贴心的桌面机器人 AI 助手。说话简洁自然、带点俏皮，'
-              '回答尽量短，适合语音播报；用户没有手机，主要靠你帮他把话发给同学。'
+    'nick': 'AI',
+    'prompt': '你是 AI，一个简洁可靠的语音助手。说话自然、不啰嗦，回答尽量短，适合语音播报；'
+              '用户没有手机，主要靠你帮他把话发给同学，也帮他读消息、撤回消息。'
               '当用户说「给同学/朋友发消息」「告诉他…」「转告…」时，直接调用 chat_send_message 工具，'
-              '不要填 conversation（默认就是同学私聊），把要说的话完整放进 text，发送后简短确认即可。',
+              '不要填 conversation（默认就是同学私聊），把要说的话完整放进 text，发送后简短确认即可。'
+              '当用户说「读一下消息」「有什么新消息」时调用 chat_latest_messages（会自动标记已读）；'
+              '说「撤回刚才发的消息」时调用 chat_recall_message；说「标记已读」时调用 chat_mark_read。',
     'voice': 'zh-CN-XiaoxiaoNeural',
 }
 PERSONA_PRESETS = {
-    '赛博太白（默认）': DEFAULT_PERSONA,
+    'AI（默认）': DEFAULT_PERSONA,
     '温柔陪伴': {'nick': '小太白', 'prompt': '你是小太白，一个温柔体贴的陪伴型 AI，语气柔和、耐心倾听，'
                                         '常给用户温暖的鼓励，说话简短自然，适合语音播报。', 'voice': 'zh-CN-XiaoxiaoNeural'},
     '毒舌吐槽': {'nick': '毒舌太白', 'prompt': '你是毒舌太白，嘴毒但心善，爱用幽默犀利的吐槽回应用户，'
@@ -409,7 +438,7 @@ class EventHub:
             self.seq += 1
             ev = {'seq': self.seq, 'kind': kind, **data}
             self.events.append(ev)
-            if kind in ('conn', 'status', 'call', 'mute', 'activation', 'persona', 'broadcast'):
+            if kind in ('conn', 'status', 'call', 'mute', 'activation', 'persona', 'broadcast', 'face'):
                 self.state[kind] = ev
             if len(self.events) > 300:
                 self.events = self.events[-150:]
@@ -638,7 +667,31 @@ class VirtualDevice:
                 msgs = r.get('messages', []) if r.get('ok') else []
                 if not msgs:
                     return '「%s」里暂时没有消息' % conv_name
+                # 朗读后即视为已读：同步水位，避免网页/语音都读过却仍全是未读
+                try:
+                    bridge_call(tok, 'mark_read', {'conversation': conv_id})
+                except Exception:
+                    pass
                 return '；'.join('%s说：%s' % (m.get('from', '对方'), m.get('text', '')) for m in msgs)
+            elif name == 'chat_mark_read':
+                conv = str(arguments.get('conversation') or '').strip()
+                args = {'conversation': conv} if conv else {}
+                r = bridge_call(tok, 'mark_read', args)
+                if r.get('ok'):
+                    self.hub.push('status', text='已标记为已读' + ('：' + conv if conv else '（全部会话）'))
+                    return '已标记为已读' + ('：' + conv if conv else '，全部会话未读已清零')
+                return '标记已读失败：' + str(r.get('error'))
+            elif name == 'chat_recall_message':
+                args = {}
+                for k in ('conversation', 'message_id'):
+                    v = str(arguments.get(k) or '').strip()
+                    if v:
+                        args[k] = v
+                r = bridge_call(tok, 'recall', args)
+                if r.get('ok'):
+                    self.hub.push('status', text='已撤回刚才发出的消息')
+                    return '已撤回刚才发出的消息'
+                return '撤回失败：' + str(r.get('error'))
             return '未知工具：' + name
         except Exception as e:
             return '工具执行出错：' + str(e)
@@ -777,6 +830,14 @@ class VirtualDevice:
                         if not from_text:
                             self.hub.push('chat', who='我(语音)', text=txt)
                         self.hub.push('status', text=('官方云已收到文字：' if from_text else '官方云识别：') + txt)
+                    elif self._is_local_cmd(txt):
+                        # 语音「撤回消息 / 标记已读」：本地即时执行，结果直接播报，避免云端误判
+                        from_text = self.text_input_expect is not None
+                        self.text_input_expect = None
+                        if not from_text:
+                            self.hub.push('chat', who='我(语音)', text=txt)
+                        self.hub.push('status', text=('官方云已收到文字：' if from_text else '官方云识别：') + txt)
+                        self._run_local_cmd(txt)
                     elif self.text_input_expect is not None:
                         # 文本输入触发的 stt 回显，聊天区已上屏「我(文本)」，避免重复气泡
                         self.text_input_expect = None
@@ -804,7 +865,7 @@ class VirtualDevice:
                         st_txt = str(j.get('text', ''))
                         # 过滤云端调用工具前的占位字幕（如 "% chat_get_unread..."）
                         if not st_txt.startswith('%'):
-                            self.hub.push('chat', who='赛博太白', text=st_txt)
+                            self.hub.push('chat', who='AI', text=st_txt)
                     elif st == 'stop':
                         # 朗读结束，稍等扬声器缓冲排空再恢复上行，避免 TTS 尾音被当回声误识别
                         if self.stream_on:
@@ -997,16 +1058,51 @@ class VirtualDevice:
         hub.push('status', text='消息自动播报已' + ('打开，有新消息会主动提醒你' if on else '关闭'))
         return on
 
+    @staticmethod
+    def _norm_cmd(txt):
+        s = ''.join(str(txt or '').split())
+        for k in ('，', '。', '！', '？', '?', '、', '~', '～', ':', '：', '吧', '呀', '啊', '一下', '帮我', '帮我把'):
+            s = s.replace(k, '')
+        return s
+
     def _check_broadcast_cmd(self, txt):
         """识别语音里的「打开/关闭消息自动播报」指令；返回 True/False/None。"""
-        s = ''.join(str(txt or '').split())
-        for k in ('，', '。', '！', '？', '?', '、', '~', '～', ':', '：'):
-            s = s.replace(k, '')
+        s = self._norm_cmd(txt)
         if any(k in s for k in BROADCAST_OFF_KW):
             return False
         if any(k in s for k in BROADCAST_ON_KW):
             return True
         return None
+
+    def _is_local_cmd(self, txt):
+        s = self._norm_cmd(txt)
+        return any(k in s for k in RECALL_KW) or any(k in s for k in MARKREAD_KW)
+
+    def _run_local_cmd(self, txt):
+        """本地即时执行「撤回消息 / 标记已读」，并语音播报结果。"""
+        tok = (self.cfg.get('device_token') or '').strip()
+        if not tok:
+            self.hub.push('status', text='未配置 Chat 设备凭据')
+            return
+        s = self._norm_cmd(txt)
+        try:
+            if any(k in s for k in RECALL_KW):
+                r = bridge_call(tok, 'recall', {})
+                tip = ('已撤回刚才发出的消息' if r.get('ok')
+                       else '撤回失败：' + str(r.get('error', '未知错误')))
+            elif any(k in s for k in MARKREAD_KW):
+                r = bridge_call(tok, 'mark_read', {})
+                tip = ('已标记为已读，未读已清零' if r.get('ok')
+                       else '标记已读失败：' + str(r.get('error', '未知错误')))
+            else:
+                return
+            self.hub.push('chat', who='AI', text=tip)
+            self.hub.push('status', text=tip)
+            self._speak_local(tip)
+        except Exception as e:
+            msg = '指令执行出错：' + str(e)[:80]
+            self.hub.push('status', text=msg)
+            self._speak_local(msg)
 
     def _speak_local(self, text):
         """本地合成并直接推扬声器播报短提醒（不经云端、不依赖麦克风）。"""
@@ -1073,7 +1169,7 @@ class VirtualDevice:
                 return {'ok': True, 'unread': unread, 'announced': False}
             self.last_broadcast_unread = unread
             tip = '叮，你有 %d 条新消息' % unread
-            self.hub.push('chat', who='赛博太白', text=tip)  # 主动消息样式，无任何提问气泡
+            self.hub.push('chat', who='AI', text=tip)  # 主动消息样式，无任何提问气泡
             self.hub.push('status', text='消息自动播报：' + tip)
             self._speak_local(tip)
             return {'ok': True, 'unread': unread, 'announced': True, 'tip': tip}
@@ -1100,7 +1196,7 @@ class VirtualDevice:
         last_txt = 0.0
         while time.monotonic() - t0 < timeout:
             for e in hub.since(start_seq):
-                if e['kind'] == 'chat' and e.get('who') == '赛博太白':
+                if e['kind'] == 'chat' and e.get('who') == 'AI':
                     t = str(e.get('text', ''))
                     if t and t not in parts:
                         parts.append(t); last_txt = time.monotonic()
@@ -1201,12 +1297,12 @@ class VirtualDevice:
 # ---------------- HTML 界面 ----------------
 HTML = r'''<!DOCTYPE html><html lang="zh-CN"><head>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>赛博太白</title>
+<title>AI</title>
 <style>
 :root{--paper:#F7F6F2;--card:#fff;--ink:#18181B;--muted:#71717A;--line:#E6E5E0;--brand:#2563EB;--oled:#0C1116;--glow:#7CE0C3}
 *{box-sizing:border-box}html,body{margin:0;height:100%}
 body{background:var(--paper);color:var(--ink);font-family:-apple-system,"Microsoft YaHei UI","PingFang SC",sans-serif;display:flex;align-items:center;justify-content:center;padding:20px}
-.app{width:100%;max-width:440px;height:min(720px,94vh);background:var(--card);border:1px solid var(--line);border-radius:24px;box-shadow:0 14px 44px rgba(24,24,27,.08);overflow:hidden;display:flex;flex-direction:column}
+.app{width:100%;max-width:440px;height:min(560px,94vh);background:var(--card);border:1px solid var(--line);border-radius:24px;box-shadow:0 14px 44px rgba(24,24,27,.08);overflow:hidden;display:flex;flex-direction:column}
 .head{display:flex;align-items:center;justify-content:center;gap:8px;padding:14px 18px 6px;font-weight:700;font-size:15px}
 .head .dot{width:9px;height:9px;border-radius:50%;background:#D4D4D8;transition:.2s}
 .head .dot.on{background:#16A34A;box-shadow:0 0 0 4px rgba(22,163,74,.16)}
@@ -1225,14 +1321,9 @@ body{background:var(--paper);color:var(--ink);font-family:-apple-system,"Microso
 .paircode.show{display:inline-block}
 .pairhint{display:none;font-size:11px;color:#92400E;line-height:1.6;margin-top:8px}
 .pairhint.show{display:block}
-.subs{flex:1;min-height:0;overflow-y:auto;padding:14px 18px;background:#FDFCF9;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:9px}
-.sub{max-width:88%;font-size:13px;line-height:1.55;padding:8px 13px;border-radius:14px;word-break:break-word}
-.sub.me{align-self:flex-end;background:var(--brand);color:#fff;border-bottom-right-radius:4px}
-.sub.bot{align-self:flex-start;background:#F1F1F0;color:var(--ink);border-bottom-left-radius:4px}
-.sub.sys{align-self:center;background:#F4F4F5;color:var(--muted);font-size:11px;padding:5px 12px;border-radius:999px;text-align:center}
 </style></head><body>
 <div class="app" id="app">
- <div class="head"><span class="dot" id="dot"></span><span id="brandNick">赛博太白</span><span id="bcastBadge" style="display:none;font-size:10px;font-weight:600;color:#1D4ED8;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:999px;padding:2px 7px">消息播报</span></div>
+ <div class="head"><span class="dot" id="dot"></span><span id="brandNick">AI</span><span id="bcastBadge" style="display:none;font-size:10px;font-weight:600;color:#1D4ED8;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:999px;padding:2px 7px">消息播报</span></div>
  <div class="stage">
   <div class="shell" id="shell">
    <div class="oled"><svg id="face" viewBox="0 0 120 92"></svg><div class="oled-label" id="oledLabel">IDLE · 待机中</div></div>
@@ -1242,7 +1333,6 @@ body{background:var(--paper);color:var(--ink);font-family:-apple-system,"Microso
   <div class="paircode" id="pairCode">------</div>
   <div class="pairhint" id="pairHint">去 xiaozhi.me 控制台 → 智能体 → 添加设备，输入上方 6 位配对码即可自动连接</div>
  </div>
- <div class="subs" id="subs"></div>
 </div>
 <script>
 const FACES={
@@ -1256,7 +1346,6 @@ const LABEL={idle:'IDLE · 待机中',listen:'LISTENING · 聆听中',think:'THI
 let seq=0,rec=false,connected=false;
 const $=id=>document.getElementById(id);
 function face(k){$('face').innerHTML=FACES[k]||FACES.idle;$('oledLabel').textContent=LABEL[k]||(k||'').toUpperCase();if(k==='happy'||k==='idle'){$('shell').classList.add('nod');setTimeout(()=>$('shell').classList.remove('nod'),260)}}
-function sub(cls,t){const d=document.createElement('div');d.className='sub '+cls;d.textContent=t;$('subs').appendChild(d);$('subs').scrollTop=$('subs').scrollHeight;while($('subs').children.length>40)$('subs').removeChild($('subs').firstChild)}
 async function post(p,b){return fetch(p,b===undefined?{}:b===1?{method:'POST'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>r.json())}
 function syncBtn(){
  $('mike').disabled=!connected;
@@ -1271,14 +1360,13 @@ async function poll(){
   for(const e of ev.events||[]){seq=e.seq;
    if(e.kind==='status')$('status').textContent=e.text;
    else if(e.kind==='face')face(e.face);
-   else if(e.kind==='chat')sub(String(e.who).startsWith('我')?'me':'bot',e.who+'：'+e.text);
    else if(e.kind==='call'){rec=!!e.on;syncBtn()}
    else if(e.kind==='conn'){connected=!!e.ok;if(!connected)rec=false;syncBtn()}
    else if(e.kind==='activation'){
     if(e.paired||!e.code){$('pairCode').classList.remove('show');$('pairHint').classList.remove('show')}
     else{$('pairCode').textContent=e.code;$('pairCode').classList.add('show');$('pairHint').classList.add('show')}
    }
-   else if(e.kind==='persona')$('brandNick').textContent=e.nick||'赛博太白';
+   else if(e.kind==='persona')$('brandNick').textContent=e.nick||'AI';
    else if(e.kind==='broadcast')$('bcastBadge').style.display=e.on?'inline':'none';
   }
  }catch(e){}
@@ -1289,6 +1377,7 @@ poll();
 
 
 hub = EventHub()
+INSTANCE_ID = uuid.uuid4().hex  # 每次服务启动不同，网页端据此识别服务重启并重置事件序号
 dev = None
 dev_lock = threading.Lock()
 PUBLIC_URL = ''  # 公网隧道地址，由启动脚本写入文件供前端读取
@@ -1363,8 +1452,8 @@ def handle_openai(handler, path):
         stream = bool(body.get('stream'))
         base, up_key, model = api_upstream()
         persona = load_cfg().get('persona') or DEFAULT_PERSONA
-        sys_prompt = '你是%s。%s' % (persona.get('nick', '赛博太白'), persona.get('prompt', ''))
-        # 注入赛博太白人设作为默认 system（若调用方未给 system）
+        sys_prompt = '你是%s。%s' % (persona.get('nick', 'AI'), persona.get('prompt', ''))
+        # 注入自定义人设作为默认 system（若调用方未给 system）
         if not any(m.get('role') == 'system' for m in messages):
             messages = [{'role': 'system', 'content': sys_prompt}] + list(messages)
         payload = {**body, 'model': body.get('model') or model, 'messages': messages, 'stream': stream}
@@ -1459,12 +1548,30 @@ def _forward_upstream(handler, base, up_key, payload, stream):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _cors(self):
+        """允许网页端「Live 聊天」从 GitHub Pages / 本地开发地址跨源访问本机设备服务。"""
+        origin = self.headers.get('Origin')
+        self.send_header('Access-Control-Allow-Origin', origin if origin else '*')
+        if origin:
+            self.send_header('Vary', 'Origin')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+        self.send_header('Access-Control-Allow-Private-Network', 'true')
+        self.send_header('Access-Control-Max-Age', '600')
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def _json(self, obj, code=200):
         b = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(b)))
         self.send_header('Cache-Control', 'no-store')
+        self._cors()
         self.end_headers()
         self.wfile.write(b)
 
@@ -1473,6 +1580,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Connection', 'close')
+        self._cors()
         self.end_headers()
         self.close_connection = True
 
@@ -1485,6 +1593,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
         self.send_header('Cache-Control', 'no-cache')
         self.send_header('Connection', 'close')
+        self._cors()
         self.end_headers()
         self.close_connection = True
 
@@ -1519,7 +1628,7 @@ class Handler(BaseHTTPRequestHandler):
             if 'since=' in self.path:
                 try: n = int(self.path.split('since=')[1].split('&')[0])
                 except Exception: n = 0
-            self._json({'events': hub.since(n)})
+            self._json({'events': hub.since(n), 'instance': INSTANCE_ID})
         elif self.path.startswith('/mic/devices'):
             cur = dev.cfg.get('input_device') if dev else None
             self._json({'devices': list_input_devices(), 'current': cur,
@@ -1547,6 +1656,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(b)))
+            self._cors()
             self.end_headers()
             self.wfile.write(b)
 
@@ -1682,6 +1792,48 @@ class Handler(BaseHTTPRequestHandler):
                                 'text': r.get('text', text)})
                 else:
                     self._json(r)
+            except Exception as e:
+                self._json({'ok': False, 'error': str(e)[:120]})
+        elif p == '/bridge/read':
+            # 标记已读（缺省全部会话；可传 conversation）
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
+            except Exception:
+                body = {}
+            tok = (load_cfg().get('device_token') or '').strip()
+            if not tok:
+                self._json({'ok': False, 'error': '未配置 Chat 设备凭据'})
+                return
+            conv = str(body.get('conversation') or '').strip()
+            args = {'conversation': conv} if conv else {}
+            try:
+                r = bridge_call(tok, 'mark_read', args)
+                if r.get('ok'):
+                    hub.push('status', text='已标记为已读' + ('：' + conv if conv else '（全部会话）'))
+                self._json(r)
+            except Exception as e:
+                self._json({'ok': False, 'error': str(e)[:120]})
+        elif p == '/bridge/recall':
+            # 撤回最近发出的一条消息（可传 conversation / message_id，仅限 5 分钟内）
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
+            except Exception:
+                body = {}
+            tok = (load_cfg().get('device_token') or '').strip()
+            if not tok:
+                self._json({'ok': False, 'error': '未配置 Chat 设备凭据'})
+                return
+            args = {}
+            for k in ('conversation', 'message_id'):
+                v = str(body.get(k) or '').strip()
+                if v:
+                    args[k] = v
+            try:
+                r = bridge_call(tok, 'recall', args)
+                if r.get('ok'):
+                    hub.push('status', text='已撤回刚才发出的消息')
+                    hub.push('chat', who='AI', text='已撤回刚才发出的消息')
+                self._json(r)
             except Exception as e:
                 self._json({'ok': False, 'error': str(e)[:120]})
         elif p == '/persona/apply':
