@@ -526,8 +526,8 @@ export const DesktopWeb: React.FC<DesktopWebProps> = ({
     const nonFriends = match.filter((p) => !friendSet.has(p.id));
     const addFriend = async (p: UserProfile) => {
       try {
-        await backend.sendFriendRequest(p.id, `我是${myProfile.username}`);
-        onToast('好友申请已发送');
+        const result = await backend.sendFriendRequest(p.id, `我是${myProfile.username}`);
+        onToast(result === 'accepted' ? '对方已先申请，你们已成为好友' : '好友申请已发送');
       } catch (e: any) {
         onToast(e?.message || '发送好友申请失败');
       }

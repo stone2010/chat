@@ -74,7 +74,7 @@ export interface ChatBackend {
   loadRemarks(): Promise<Record<string, string>>;
   setRemark(peerId: string, remark: string): Promise<void>;
   loadFriends(): Promise<FriendData>;
-  sendFriendRequest(peerId: string, verifyMsg?: string): Promise<void>;
+  sendFriendRequest(peerId: string, verifyMsg?: string): Promise<'sent' | 'accepted'>;
   respondFriendRequest(reqId: string, accept: boolean): Promise<void>;
   deleteFriend(peerId: string): Promise<void>;
   matchContacts(emails: string[]): Promise<ContactMatchItem[]>;
@@ -492,21 +492,29 @@ export class SupabaseBackend implements ChatBackend {
     return { incoming, outgoing, friendIds: Array.from(friendSet) };
   }
 
-  async sendFriendRequest(peerId: string, verifyMsg = ''): Promise<void> {
+  async sendFriendRequest(peerId: string, verifyMsg = ''): Promise<'sent' | 'accepted'> {
     const uid = await this.ensureUser();
-    // 如果对方已经向我发过待处理申请，直接同意，双方自动成为好友
-    const { data: reverse } = await this.client
-      .from('chat_friend_requests')
-      .select('id')
-      .eq('requester_id', peerId)
-      .eq('addressee_id', uid)
-      .eq('status', 'pending')
-      .limit(1);
-    if (reverse && reverse.length > 0) {
-      const { error } = await this.client.rpc('chat_respond_friend_request', { req_id: reverse[0].id, accept: true });
-      if (error) throw new Error(error.message);
-      return;
-    }
+    // 查询对方是否已经向我发过待处理申请（互发申请时应自动成为好友）
+    const findReverse = async (): Promise<string | null> => {
+      const { data } = await this.client
+        .from('chat_friend_requests')
+        .select('id')
+        .eq('requester_id', peerId)
+        .eq('addressee_id', uid)
+        .eq('status', 'pending')
+        .limit(1);
+      return data?.[0]?.id || null;
+    };
+    const acceptReverse = async (id: string): Promise<boolean> => {
+      const { error } = await this.client.rpc('chat_respond_friend_request', { req_id: id, accept: true });
+      if (!error) return true;
+      // 并发下可能已被处理，重新读取状态确认
+      return !(await findReverse());
+    };
+
+    const reverseId = await findReverse();
+    if (reverseId && (await acceptReverse(reverseId))) return 'accepted';
+
     // 清理历史已拒绝旧记录，避免双方互删/重加后表内堆积多条重复关系行
     await this.client
       .from('chat_friend_requests')
@@ -520,9 +528,15 @@ export class SupabaseBackend implements ChatBackend {
       verify_msg: verifyMsg.trim().slice(0, 80),
     });
     if (error) {
-      if (error.code === '23505') throw new Error('好友申请已发送，请等待对方确认');
+      if (error.code === '23505') {
+        // 双方几乎同时互发：唯一索引冲突说明对方申请已先落库，自动同意完成好友关系
+        const id = await findReverse();
+        if (id && (await acceptReverse(id))) return 'accepted';
+        throw new Error('好友申请已发送，请等待对方确认');
+      }
       throw new Error(error.message);
     }
+    return 'sent';
   }
 
   async respondFriendRequest(reqId: string, accept: boolean): Promise<void> {
@@ -1587,13 +1601,15 @@ export class DemoBackend implements ChatBackend {
     return { incoming: Array.from(incomingMap.values()), outgoing: Array.from(outgoingMap.values()), friendIds: Array.from(friendIds) };
   }
 
-  async sendFriendRequest(peerId: string, verifyMsg = ''): Promise<void> {
+  async sendFriendRequest(peerId: string, verifyMsg = ''): Promise<'sent' | 'accepted'> {
     this.state.friendRequests ||= [];
     const reverse = this.state.friendRequests.find(
       (r) => r.requester_id === peerId && r.addressee_id === this.state.me.id && r.status === 'pending',
     );
+    let result: 'sent' | 'accepted' = 'sent';
     if (reverse) {
       reverse.status = 'accepted';
+      result = 'accepted';
     } else {
       this.state.friendRequests.unshift({
         id: `demo-fr-${Date.now()}`,
@@ -1617,6 +1633,7 @@ export class DemoBackend implements ChatBackend {
     }
     this.save();
     this.listeners.forEach((l) => l.onFriendEvent?.());
+    return result;
   }
 
   async respondFriendRequest(reqId: string, accept: boolean): Promise<void> {

@@ -676,7 +676,7 @@ export function App() {
     const syncNow = async () => {
       const b = backendRef.current;
       if (!b) return;
-      await refreshConversations();
+      await Promise.all([refreshConversations(), refreshFriends()]);
       const cid = activeConvRef.current;
       if (cid && !document.hidden) {
         await syncIncremental(cid, true);
@@ -689,7 +689,10 @@ export function App() {
     window.addEventListener('focus', syncNow);
     window.addEventListener('online', syncNow);
     const interval = window.setInterval(() => {
-      if (!document.hidden) refreshConversations();
+      if (!document.hidden) {
+        void refreshConversations();
+        void refreshFriends();
+      }
     }, 25000);
     return () => {
       document.removeEventListener('visibilitychange', onVis);
@@ -697,7 +700,7 @@ export function App() {
       window.removeEventListener('online', syncNow);
       window.clearInterval(interval);
     };
-  }, [screen, refreshConversations, syncIncremental]);
+  }, [screen, refreshConversations, refreshFriends, syncIncremental]);
 
   // Notification taps
   useEffect(() => {
@@ -1322,9 +1325,9 @@ export function App() {
         }}
         myUsername={myProfile.username}
         onAddFriend={async (pid, verifyMsg) => {
-          await backend.sendFriendRequest(pid, verifyMsg?.trim() || `我是${myProfile.username}`);
+          const result = await backend.sendFriendRequest(pid, verifyMsg?.trim() || `我是${myProfile.username}`);
           await refreshFriends();
-          showToast('好友申请已发送');
+          showToast(result === 'accepted' ? '对方已先申请，你们已成为好友' : '好友申请已发送');
         }}
         onDeleteFriend={async (pid) => {
           await backend.deleteFriend(pid);
@@ -1645,9 +1648,9 @@ export function App() {
                 onSearchUsers={searchUsersCb}
                 onAddFriend={async (pid) => {
                   try {
-                    await backend.sendFriendRequest(pid, `我是${myProfile.username}`);
+                    const result = await backend.sendFriendRequest(pid, `我是${myProfile.username}`);
                     await refreshFriends();
-                    showToast('好友申请已发送');
+                    showToast(result === 'accepted' ? '对方已先申请，你们已成为好友' : '好友申请已发送');
                   } catch (e: any) {
                     showToast(e?.message || '发送申请失败');
                   }

@@ -133,7 +133,7 @@ export const ContactsSyncModal: React.FC<{
   const handleAddFriend = async (m: ContactMatchItem) => {
     setBusyPeer(m.id);
     try {
-      await backend.sendFriendRequest(m.id, '通过邮箱通讯录匹配添加');
+      const result = await backend.sendFriendRequest(m.id, '通过邮箱通讯录匹配添加');
       const fd = await backend.loadFriends();
       setFriendIds(new Set(fd.friendIds));
       setPendingIds(new Set(fd.outgoing.filter((r) => r.status === 'pending').map((r) => r.addressee_id)));
@@ -141,7 +141,7 @@ export const ContactsSyncModal: React.FC<{
         onToast?.(`已与 ${m.username} 成为好友`);
       } else {
         setSentIds((prev) => new Set(prev).add(m.id));
-        onToast?.('好友申请已发送');
+        onToast?.(result === 'accepted' ? '对方已先申请，你们已成为好友' : '好友申请已发送');
       }
     } catch (e: any) {
       onToast?.(e?.message || '发送申请失败');
@@ -378,11 +378,11 @@ export const GithubFriendsModal: React.FC<{
   const addFriend = async (uid: string) => {
     setBusyPeer(uid);
     try {
-      await backend.sendFriendRequest(uid, '通过 GitHub 好友列表添加');
+      const result = await backend.sendFriendRequest(uid, '通过 GitHub 好友列表添加');
       const fd = await backend.loadFriends();
       setFriendIds(new Set(fd.friendIds));
       setSentIds((prev) => new Set(prev).add(uid));
-      onToast?.(fd.friendIds.includes(uid) ? '已成为好友' : '好友申请已发送');
+      onToast?.(fd.friendIds.includes(uid) ? '已成为好友' : result === 'accepted' ? '对方已先申请，你们已成为好友' : '好友申请已发送');
     } catch (e: any) {
       onToast?.(e?.message || '操作失败');
     } finally {
