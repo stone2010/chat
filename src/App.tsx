@@ -609,10 +609,13 @@ export function App() {
         const conv = convsRef.current.find((c) => c.id === msg.conversation_id);
         const muted = !!conv?.muted;
         if (msg.sender_id !== myId && !muted && (document.hidden || msg.conversation_id !== activeConvRef.current)) {
-          const title = conv && conv.type === 'group' ? `${msg.sender_name || '好友'} · ${conv.name}` : `${msg.sender_name || '好友'} · Chat`;
+          const previewText = formatMessagePreview(msg) || '[消息]';
+          const isGroup = conv?.type === 'group';
+          const title = isGroup ? conv?.name || '群聊消息' : conv?.name || msg.sender_name || '好友';
+          const body = isGroup ? `${msg.sender_name || '好友'}: ${previewText}` : previewText;
           const uInConv = (conv?.unreadCount || 0) + 1;
           const totalU = convsRef.current.reduce((acc, c) => acc + (c.muted ? 0 : c.unreadCount || 0), 0) + 1;
-          notifyNewMessage(title, formatMessagePreview(msg) || '[消息]', msg.conversation_id, { createdAtIso: msg.created_at, unreadCount: uInConv, totalUnread: totalU }).catch(() => undefined);
+          notifyNewMessage(title, body, msg.conversation_id, { createdAtIso: msg.created_at, unreadCount: uInConv, totalUnread: totalU }).catch(() => undefined);
         }
         scheduleConversationsRefresh();
       },

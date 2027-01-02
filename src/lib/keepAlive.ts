@@ -50,6 +50,7 @@ export interface KeepAlivePluginApi {
   requestOverlayPermission(): Promise<{ granted: boolean; opened: boolean; status: KeepAliveStatus }>;
   setOverlayPopupEnabled(options: { enabled: boolean }): Promise<KeepAliveStatus>;
   setMiuiSetupConfirmed(options: { confirmed: boolean }): Promise<KeepAliveStatus>;
+  setHuaweiSetupConfirmed(options: { confirmed: boolean }): Promise<KeepAliveStatus>;
   openGlobalNotificationSettings(): Promise<void>;
   openMiuiPermissionEditor(): Promise<void>;
   markConversationRead(options: { conversationId: string; remainingUnread: number }): Promise<void>;
@@ -342,6 +343,11 @@ export async function setOverlayPopupEnabled(enabled: boolean): Promise<KeepAliv
 export async function setMiuiSetupConfirmed(confirmed: boolean): Promise<KeepAliveStatus | null> {
   if (!isNativeAndroid) return null;
   return KeepAliveNative.setMiuiSetupConfirmed({ confirmed });
+}
+
+export async function setHuaweiSetupConfirmed(confirmed: boolean): Promise<KeepAliveStatus | null> {
+  if (!isNativeAndroid) return null;
+  return KeepAliveNative.setHuaweiSetupConfirmed({ confirmed });
 }
 
 export async function openGlobalNotificationSettings(): Promise<void> {

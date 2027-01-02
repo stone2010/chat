@@ -178,6 +178,8 @@ export interface KeepAliveStatus {
   overlayEnabled?: boolean;
   overlayPopupEnabled?: boolean;
   miuiSetupConfirmed?: boolean;
+  huaweiSetupConfirmed?: boolean;
+  huaweiBadgeLastResult?: string;
 }
 
 export function formatMessagePreview(m: {

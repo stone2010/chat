@@ -52,7 +52,11 @@ public final class NativeMessageNotifier {
     private static final int MAX_VISIBLE_CONV_NOTIFICATIONS = 3;
 
     private static ScheduledExecutorService executor;
-    private static final Map<String, String> nameCache = new HashMap<>();
+    private static final long NAME_CACHE_TTL_MS = 60_000L;
+    private static final Map<String, String> nameCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, Long> nameCacheAt = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, String> remarksCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile long remarksLoadedAt = 0L;
 
     private NativeMessageNotifier() {}
 
@@ -217,8 +221,8 @@ public final class NativeMessageNotifier {
                 }
             }
 
-            // 1) 新到消息：弹横幅 + 铃声震动 + 焦点通知
-            Map<String, String> senderNames = resolveSenderNames(ctx, pendingNew, url, anonKey, token);
+            // 1) 新到消息：弹横幅 + 铃声震动 + 悬浮窗弹窗
+            Map<String, String> resolvedNames = resolveDisplayNames(pendingNew, url, anonKey, token);
             Set<String> alertedIds = new HashSet<>();
             for (JSONObject c : pendingNew) {
                 String convId = c.optString("id", "");
@@ -226,17 +230,18 @@ public final class NativeMessageNotifier {
                 JSONObject last = c.optJSONObject("last_message");
                 if (last == null) continue;
                 String preview = previewOf(last);
-                String convName = c.optString("name", "");
+                String convName = optNonEmpty(c, "name");
+                String peerId = optNonEmpty(c, "peer_id");
                 String sid = last.optString("sender_id", "");
-                String senderName = senderNames.containsKey(sid) ? senderNames.get(sid) : "好友";
-                if (senderName == null || senderName.isEmpty()) senderName = "好友";
+                String senderName = displayOrFallback(resolvedNames.get(sid));
                 String title;
                 String text;
                 if ("group".equals(c.optString("type", ""))) {
-                    title = senderName + " · " + (convName.isEmpty() ? "群聊" : convName);
-                    text = preview;
+                    title = convName.isEmpty() ? "群聊消息" : convName;
+                    text = senderName + ": " + preview;
                 } else {
-                    title = !convName.isEmpty() ? convName : senderName;
+                    String peerName = resolvedNames.get(peerId);
+                    title = peerName != null && !peerName.isEmpty() ? peerName : (!convName.isEmpty() ? convName : senderName);
                     text = preview;
                 }
                 int unread = Math.max(1, c.optInt("unread_count", 1));
@@ -260,16 +265,20 @@ public final class NativeMessageNotifier {
                 if (prevBadge != badgeContribution || !inRemain) {
                     JSONObject last = convObj.optJSONObject("last_message");
                     String preview = last != null ? previewOf(last) : "你有一条未读消息";
-                    String convName = convObj.optString("name", "");
-                    String sid = last != null ? last.optString("sender_id", "") : "";
-                    String sname = resolveSingleName(ctx, sid, url, anonKey, token);
+                    String convName = optNonEmpty(convObj, "name");
+                    String peerId = optNonEmpty(convObj, "peer_id");
+                    List<JSONObject> single = new ArrayList<>();
+                    single.add(convObj);
+                    Map<String, String> names = resolveDisplayNames(single, url, anonKey, token);
+                    String sname = last != null ? displayOrFallback(names.get(last.optString("sender_id", ""))) : "好友";
                     String title;
                     String text;
                     if ("group".equals(convObj.optString("type", ""))) {
-                        title = sname + " · " + (convName.isEmpty() ? "群聊" : convName);
-                        text = preview;
+                        title = convName.isEmpty() ? "群聊消息" : convName;
+                        text = sname + ": " + preview;
                     } else {
-                        title = !convName.isEmpty() ? convName : (sname.isEmpty() ? "好友" : sname);
+                        String peerName = peerId.isEmpty() ? null : names.get(peerId);
+                        title = peerName != null && !peerName.isEmpty() ? peerName : (!convName.isEmpty() ? convName : sname);
                         text = preview;
                     }
                     int unread = Math.max(1, convObj.optInt("unread_count", 1));
@@ -313,24 +322,99 @@ public final class NativeMessageNotifier {
         return null;
     }
 
-    private static String resolveSingleName(Context ctx, String sid, String url, String anonKey, String token) {
-        if (sid == null || sid.isEmpty()) return "好友";
-        String cached = nameCache.get(sid);
-        if (cached != null) return cached;
+    private static String optNonEmpty(JSONObject obj, String key) {
+        Object v = obj.opt(key);
+        if (v == null || JSONObject.NULL.equals(v)) return "";
+        String s = String.valueOf(v).trim();
+        return "null".equalsIgnoreCase(s) ? "" : s;
+    }
+
+    private static String displayOrFallback(String name) {
+        return name == null || name.trim().isEmpty() ? "好友" : name.trim();
+    }
+
+    /** 拉取当前用户的好友备注（RLS 自动限定 owner_id = auth.uid()），60 秒过期，改备注无需重启进程。 */
+    private static void loadRemarksIfNeeded(String url, String anonKey, String token) {
+        long now = System.currentTimeMillis();
+        if (now - remarksLoadedAt < NAME_CACHE_TTL_MS) return;
         try {
-            String resp = httpRequest("GET", url + "/rest/v1/chat_profiles?select=id,username&id=eq." + sid, anonKey, token, null);
-            if (resp != null && resp.startsWith("[")) {
+            String resp = httpRequest("GET", url + "/rest/v1/chat_contact_remarks?select=peer_id,remark", anonKey, token, null);
+            if (resp != null && resp.trim().startsWith("[")) {
                 JSONArray arr = new JSONArray(resp);
-                if (arr.length() > 0 && arr.optJSONObject(0) != null) {
-                    String uname = arr.optJSONObject(0).optString("username", "");
-                    if (!uname.isEmpty()) {
-                        nameCache.put(sid, uname);
-                        return uname;
-                    }
+                remarksCache.clear();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject r = arr.optJSONObject(i);
+                    if (r == null) continue;
+                    String peerId = optNonEmpty(r, "peer_id");
+                    String remark = optNonEmpty(r, "remark");
+                    if (!peerId.isEmpty() && !remark.isEmpty()) remarksCache.put(peerId, remark);
                 }
+                remarksLoadedAt = now;
             }
         } catch (Throwable ignored) {}
-        return "好友";
+    }
+
+    private static String getCachedUsername(String sid) {
+        Long at = nameCacheAt.get(sid);
+        if (at == null || System.currentTimeMillis() - at > NAME_CACHE_TTL_MS) return null;
+        return nameCache.get(sid);
+    }
+
+    private static void putCachedUsername(String sid, String username) {
+        if (sid == null || sid.isEmpty() || username == null || username.trim().isEmpty()) return;
+        nameCache.put(sid, username.trim());
+        nameCacheAt.put(sid, System.currentTimeMillis());
+    }
+
+    /** 一次性解析一批会话涉及的所有用户显示名（备注优先、username 兜底）：私聊取 peer_id，群聊发送者取 sender_id。 */
+    private static Map<String, String> resolveDisplayNames(List<JSONObject> convs, String url, String anonKey, String token) {
+        loadRemarksIfNeeded(url, anonKey, token);
+        Map<String, String> result = new HashMap<>();
+        List<String> missing = new ArrayList<>();
+        for (JSONObject c : convs) {
+            List<String> ids = new ArrayList<>();
+            String peerId = optNonEmpty(c, "peer_id");
+            if (!peerId.isEmpty()) ids.add(peerId);
+            JSONObject last = c.optJSONObject("last_message");
+            if (last != null) {
+                String sid = optNonEmpty(last, "sender_id");
+                if (!sid.isEmpty() && !ids.contains(sid)) ids.add(sid);
+            }
+            for (String uid : ids) {
+                String remark = remarksCache.get(uid);
+                if (remark != null && !remark.isEmpty()) {
+                    result.put(uid, remark);
+                    continue;
+                }
+                String cached = getCachedUsername(uid);
+                if (cached != null) result.put(uid, cached);
+                else if (!missing.contains(uid)) missing.add(uid);
+            }
+        }
+        if (!missing.isEmpty()) {
+            try {
+                StringBuilder in = new StringBuilder();
+                for (int i = 0; i < missing.size(); i++) {
+                    if (i > 0) in.append(',');
+                    in.append(missing.get(i));
+                }
+                String resp = httpRequest("GET", url + "/rest/v1/chat_profiles?select=id,username&id=in.(" + in + ")", anonKey, token, null);
+                if (resp != null && resp.startsWith("[")) {
+                    JSONArray arr = new JSONArray(resp);
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject p = arr.optJSONObject(i);
+                        if (p == null) continue;
+                        String id = p.optString("id", "");
+                        String uname = optNonEmpty(p, "username");
+                        if (!id.isEmpty() && !uname.isEmpty()) {
+                            putCachedUsername(id, uname);
+                            if (!result.containsKey(id)) result.put(id, uname);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return result;
     }
 
     private static String refreshTokenIfNeeded(Context ctx) {
@@ -360,44 +444,6 @@ public final class NativeMessageNotifier {
         } catch (Exception e) {
             return null;
         }
-    }
-
-    private static Map<String, String> resolveSenderNames(Context ctx, List<JSONObject> toNotify, String url, String anonKey, String token) {
-        Map<String, String> result = new HashMap<>();
-        List<String> missing = new ArrayList<>();
-        for (JSONObject c : toNotify) {
-            JSONObject last = c.optJSONObject("last_message");
-            if (last == null) continue;
-            String sid = last.optString("sender_id", "");
-            if (sid.isEmpty()) continue;
-            String cached = nameCache.get(sid);
-            if (cached != null) result.put(sid, cached);
-            else if (!missing.contains(sid)) missing.add(sid);
-        }
-        if (!missing.isEmpty()) {
-            try {
-                StringBuilder in = new StringBuilder();
-                for (int i = 0; i < missing.size(); i++) {
-                    if (i > 0) in.append(',');
-                    in.append(missing.get(i));
-                }
-                String resp = httpRequest("GET", url + "/rest/v1/chat_profiles?select=id,username&id=in.(" + in + ")", anonKey, token, null);
-                if (resp != null && resp.startsWith("[")) {
-                    JSONArray arr = new JSONArray(resp);
-                    for (int i = 0; i < arr.length(); i++) {
-                        JSONObject p = arr.optJSONObject(i);
-                        if (p == null) continue;
-                        String id = p.optString("id", "");
-                        String uname = p.optString("username", "");
-                        if (!id.isEmpty() && !uname.isEmpty()) {
-                            nameCache.put(id, uname);
-                            result.put(id, uname);
-                        }
-                    }
-                }
-            } catch (Exception ignored) {}
-        }
-        return result;
     }
 
     private static String httpRequest(String method, String urlStr, String anonKey, String bearer, String body) {

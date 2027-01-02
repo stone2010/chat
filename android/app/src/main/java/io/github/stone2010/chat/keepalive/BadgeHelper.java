@@ -27,7 +27,12 @@ import java.lang.reflect.Method;
  * 5. 三星 / 通用：android.intent.action.BADGE_COUNT_UPDATE 广播与三星角标 ContentProvider。
  */
 public final class BadgeHelper {
+    private static volatile String lastHuaweiBadgeResult = "";
     private BadgeHelper() {}
+
+    public static String getLastHuaweiBadgeResult() {
+        return lastHuaweiBadgeResult;
+    }
 
     /** 给单条通知设置「该通知代表的消息条数」（MIUI 角标按通知累加，因此传该会话未读数而非总数）。 */
     public static void applyMessageCount(Notification notification, int count) {
@@ -134,13 +139,18 @@ public final class BadgeHelper {
             bundle.putString("package", pkg);
             bundle.putString("class", cls);
             bundle.putInt("badgenumber", count);
-            ctx.getContentResolver().call(
+            Bundle out = ctx.getContentResolver().call(
                 Uri.parse("content://com.huawei.android.launcher.settings/badge/"),
                 "change_badge",
                 null,
                 bundle
             );
-        } catch (Throwable ignored) {}
+            lastHuaweiBadgeResult = "华为角标接口已写入 badgenumber=" + count + (out != null ? "（桌面返回正常）" : "（接口已受理）");
+        } catch (SecurityException e) {
+            lastHuaweiBadgeResult = "角标接口权限被拒（请到应用通知页开启「桌面图标角标」）：" + e.getMessage();
+        } catch (Throwable t) {
+            lastHuaweiBadgeResult = "角标接口异常：" + t.getClass().getSimpleName() + (t.getMessage() != null ? " " + t.getMessage() : "");
+        }
     }
 
     private static void trySamsungBadge(Context ctx, String pkg, String cls, int count) {

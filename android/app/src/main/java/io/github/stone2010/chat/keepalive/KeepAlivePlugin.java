@@ -156,16 +156,22 @@ public class KeepAlivePlugin extends Plugin {
         JSObject ret = new JSObject();
         boolean grantedBefore = FloatingBannerHelper.canDraw(ctx);
         if (!grantedBefore) {
-            try {
-                Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + ctx.getPackageName()));
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(intent);
-            } catch (Throwable t) {
+            List<Intent> candidates = new ArrayList<>();
+            candidates.add(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + ctx.getPackageName())));
+            candidates.add(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+            // 华为 / 鸿蒙 4 部分系统版本把悬浮窗放在「手机管家 → 悬浮窗管理」或独立权限页
+            if (PlatformUtils.isHuaweiOrHonor()) {
+                candidates.add(comp("com.huawei.systemmanager", "com.huawei.systemmanager.addviewmonitor.AddViewMonitorActivity"));
+                candidates.add(comp("com.hihonor.systemmanager", "com.huawei.systemmanager.addviewmonitor.AddViewMonitorActivity"));
+            }
+            candidates.add(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.getPackageName())));
+            for (Intent c : candidates) {
                 try {
-                    Intent fallback = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION);
-                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(fallback);
+                    c.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(c);
+                    break;
                 } catch (Throwable ignored) {
+                    // try next candidate
                 }
             }
         }
@@ -187,6 +193,13 @@ public class KeepAlivePlugin extends Plugin {
     public void setMiuiSetupConfirmed(PluginCall call) {
         boolean confirmed = Boolean.TRUE.equals(call.getBoolean("confirmed", true));
         prefs(getContext()).edit().putBoolean("miui_notif_setup_confirmed", confirmed).apply();
+        call.resolve(buildStatus());
+    }
+
+    @PluginMethod
+    public void setHuaweiSetupConfirmed(PluginCall call) {
+        boolean confirmed = Boolean.TRUE.equals(call.getBoolean("confirmed", true));
+        prefs(getContext()).edit().putBoolean("huawei_notif_setup_confirmed", confirmed).apply();
         call.resolve(buildStatus());
     }
 
@@ -407,7 +420,9 @@ public class KeepAlivePlugin extends Plugin {
                 JSObject ret = new JSObject();
                 ret.put("opened", true);
                 ret.put("fallback", false);
-                ret.put("message", "请在列表中找到「Chat」并开启自启动开关。");
+                ret.put("message", PlatformUtils.isHuaweiOrHonor()
+                    ? "找到 Chat，选「手动管理」，勾选「允许自启动」「允许关联启动」「允许后台活动」3 项"
+                    : "请在列表中找到「Chat」并开启自启动开关。");
                 call.resolve(ret);
                 return;
             } catch (Exception ignored) {
@@ -624,6 +639,8 @@ public class KeepAlivePlugin extends Plugin {
         obj.put("overlayEnabled", FloatingBannerHelper.canDraw(ctx));
         obj.put("overlayPopupEnabled", FloatingBannerHelper.isPopupEnabled(ctx));
         obj.put("miuiSetupConfirmed", prefs(ctx).getBoolean("miui_notif_setup_confirmed", false));
+        obj.put("huaweiSetupConfirmed", prefs(ctx).getBoolean("huawei_notif_setup_confirmed", false));
+        obj.put("huaweiBadgeLastResult", BadgeHelper.getLastHuaweiBadgeResult());
         return obj;
     }
 

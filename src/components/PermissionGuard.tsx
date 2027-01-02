@@ -8,6 +8,7 @@ import {
   requestNotificationPermission,
   requestOverlayPermission,
   setAutostartConfirmed,
+  setHuaweiSetupConfirmed,
   setMiuiSetupConfirmed,
 } from '../lib/keepAlive';
 import { Icon } from './Icon';
@@ -32,6 +33,7 @@ export const PermissionGuard: React.FC = () => {
   const [busy, setBusy] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [xiaomiTipDismissed, setXiaomiTipDismissed] = useState(false);
+  const [huaweiTipDismissed, setHuaweiTipDismissed] = useState(false);
   const awaitingSettingsRef = useRef<'notif' | 'autostart' | null>(null);
   const visibleModalRef = useRef(false);
 
@@ -159,6 +161,70 @@ export const PermissionGuard: React.FC = () => {
           </div>
         </div>
         {busy === 'overlay' && <div className="mt-2 text-[11.5px] text-amber-800">请在系统页面打开「在其他应用上层显示」后返回…</div>}
+      </div>
+    );
+  }
+
+  // 华为 / 荣耀 / 鸿蒙：通知和自启动开了，但「横幅通知/桌面角标」默认关闭时，弹出专修卡引导开启悬浮窗或跳通知总页
+  if (
+    isAllGranted(status) &&
+    status.isHuawei &&
+    !popupReady &&
+    !status.huaweiSetupConfirmed &&
+    !huaweiTipDismissed &&
+    !isOnboardingVisible()
+  ) {
+    return (
+      <div className="fixed inset-x-3 z-[80] mx-auto max-w-md rounded-3xl border-2 border-[#2563eb] bg-[#eff6ff] p-4 shadow-2xl" style={{ top: 'calc(env(safe-area-inset-top, 0px) + 10px)' }}>
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Icon name="warning" size={20} />
+            <span className="text-[15px] font-bold text-[#1e3a8a]">华为/鸿蒙消息不弹横幅、没红点？</span>
+          </div>
+          <button
+            onClick={() => setHuaweiTipDismissed(true)}
+            aria-label="本次关闭提示"
+            className="px-1 text-[18px] leading-none text-blue-700/60"
+          >
+            ×
+          </button>
+        </div>
+        <p className="mt-2 text-[12.5px] leading-relaxed text-[#1e40af]">
+          鸿蒙 4 对普通应用默认关闭「横幅通知」，且「实况窗」仅对商店审核应用开放。推荐直接开悬浮窗弹窗（绕开系统限制）；或去通知总页手动开横幅和角标：
+        </p>
+        <div className="mt-3 space-y-2">
+          <button
+            onClick={async () => {
+              setBusy('hw-overlay');
+              await requestOverlayPermission().catch(() => undefined);
+              setTimeout(() => {
+                refresh({ autoClose: true });
+                setBusy(null);
+              }, 1200);
+            }}
+            className="h-10 w-full rounded-xl bg-[#2E52FF] text-[13.5px] font-semibold text-white active:opacity-90"
+          >
+            方式 A：一键开启顶部悬浮窗弹窗（推荐，1个开关）
+          </button>
+          <div className="flex gap-2">
+            <button
+              onClick={() => openNotificationSettings().catch(() => undefined)}
+              className="h-10 flex-1 rounded-xl border border-[#2563eb] bg-white text-[12.5px] font-semibold text-[#1d4ed8]"
+            >
+              方式 B：开横幅+角标
+            </button>
+            <button
+              onClick={async () => {
+                const s = await setHuaweiSetupConfirmed(true);
+                if (s) setStatus(s);
+              }}
+              className="h-10 rounded-xl bg-blue-100 px-3 text-[12px] font-semibold text-[#1d4ed8]"
+            >
+              我已开启
+            </button>
+          </div>
+        </div>
+        {busy === 'hw-overlay' && <div className="mt-2 text-[11.5px] text-blue-800">请在系统页面打开「悬浮窗 / 在其他应用上层显示」后返回…</div>}
       </div>
     );
   }
